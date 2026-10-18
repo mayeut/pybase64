@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import sys
 from base64 import b64decode as builtin_decode
 from base64 import b64encode as builtin_encode
@@ -10,6 +11,7 @@ from pybase64._unspecified import _Unspecified
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
+    from collections.abc import Generator
     from typing import Final, Literal
 
     from pybase64._typing import Buffer
@@ -28,20 +30,12 @@ if not _PYTHON_3_15_API:
     _IGNORECHARS_VALIDATE_FALSE: Final = bytes(i for i in range(256) if i not in _BASE64_ALPHABET)
 
 
-def _get_simd_name(flags: int) -> str:
-    assert flags == 0  # noqa: S101
-    return "fallback"
+def _get_version_metadata() -> str:
+    return "C extension inactive"
 
 
-def _get_simd_path() -> int:
-    return 0
-
-
-def _get_bytes(s: str | Buffer, *, allow_str: bool = True) -> bytes | bytearray:
+def _get_bytes(s: str | Buffer) -> bytes | bytearray:
     if isinstance(s, str):
-        if not allow_str:
-            msg = "argument should be a bytes-like object"
-            raise TypeError(msg) from None
         try:
             return s.encode("ascii")
         except UnicodeEncodeError:
@@ -50,11 +44,8 @@ def _get_bytes(s: str | Buffer, *, allow_str: bool = True) -> bytes | bytearray:
     if isinstance(s, _BYTES_TYPES):
         return s
     try:
-        mv = memoryview(s)
-        if not mv.c_contiguous:
-            msg = f"{s.__class__.__name__!r:s}: underlying buffer is not C-contiguous"
-            raise BufferError(msg)
-        return mv.tobytes()
+        with memoryview(s) as mv:
+            return mv.tobytes()
     except TypeError:
         msg = (
             "argument should be a bytes-like object or ASCII "
@@ -63,13 +54,22 @@ def _get_bytes(s: str | Buffer, *, allow_str: bool = True) -> bytes | bytearray:
         raise TypeError(msg) from None
 
 
-def _validate_altchars(altchars: bytes | bytearray) -> bytes | bytearray | None:
-    if len(altchars) != 2:
-        msg = "len(altchars) != 2"
+def _validate_altchars(altchars: str | Buffer, *, decode: bool) -> bytes | bytearray | None:
+    try:
+        altchars_ = _get_bytes(altchars)
+    except TypeError:
+        if not decode:
+            try:
+                _ = len(altchars)  # type: ignore[arg-type]
+            except TypeError as e:
+                raise e from None
+        raise
+    if len(altchars_) != 2:
+        msg = f"invalid altchars: {altchars!r}"
         raise ValueError(msg) from None
-    if altchars == b"+/":
+    if altchars_ == b"+/":
         return None
-    return altchars
+    return altchars_
 
 
 def b64decode(  # noqa: C901
@@ -117,7 +117,7 @@ def b64decode(  # noqa: C901
     s = _get_bytes(s)
     has_bad_chars = False
     if altchars is not None:
-        altchars = _validate_altchars(_get_bytes(altchars))
+        altchars = _validate_altchars(altchars, decode=True)
 
     if validate is _UNSPECIFIED:
         validate = ignorechars is not _UNSPECIFIED
@@ -137,7 +137,11 @@ def b64decode(  # noqa: C901
         return builtin_decode(s, altchars, **kwargs)  # type: ignore[arg-type]
 
     if ignorechars is not _UNSPECIFIED:
-        ignorechars_ = _get_bytes(ignorechars, allow_str=False)
+        with memoryview(ignorechars) as mv:
+            if not mv.c_contiguous:
+                msg = f"{ignorechars.__class__.__name__}: underlying buffer is not C-contiguous"
+                raise BufferError(msg)
+        ignorechars_ = _get_bytes(ignorechars)
 
     if altchars is not None:
         if ignorechars is _UNSPECIFIED:
@@ -329,12 +333,12 @@ def b64encode(
 
     The result is returned as a :class:`bytes` object.
     """
-    mv = memoryview(s)
-    if not mv.c_contiguous:
-        msg = f"{s.__class__.__name__!r:s}: underlying buffer is not C-contiguous"
-        raise BufferError(msg)
+    with memoryview(s) as mv:
+        if not mv.c_contiguous:
+            msg = f"{s.__class__.__name__}: underlying buffer is not C-contiguous"
+            raise BufferError(msg)
     if altchars is not None:
-        altchars = _validate_altchars(_get_bytes(altchars))
+        altchars = _validate_altchars(altchars, decode=False)
     if wrapcol < 0:
         msg = "wrapcol must be >= 0"
         raise ValueError(msg)
@@ -392,11 +396,11 @@ def encodebytes(s: Buffer) -> bytes:
 
     The result is returned as a :class:`bytes` object.
     """  # noqa: D205
-    mv = memoryview(s)
-    if not mv.c_contiguous:
-        msg = f"{s.__class__.__name__!r:s}: underlying buffer is not C-contiguous"
-        raise BufferError(msg)
-    return builtin_encodebytes(s)
+    with _legacy_memory_view(s) as mv:
+        if not mv.c_contiguous:
+            msg = f"{s.__class__.__name__}: underlying buffer is not C-contiguous"
+            raise BufferError(msg)
+        return builtin_encodebytes(s)
 
 
 def standard_b64decode(s: str | Buffer) -> bytes:
@@ -456,3 +460,41 @@ def urlsafe_b64encode(s: Buffer, *, padded: bool = True) -> bytes:
     The result can still contain ``=`` if ``padded`` is true (default).
     """
     return b64encode(s, b"-_", padded=padded)
+
+
+def decodebytes(s: Buffer) -> bytes:
+    """Decode bytes encoded with the standard Base64 alphabet.
+
+    Argument ``s`` is a :term:`bytes-like object` to decode.
+
+    The result is returned as a :class:`bytes` object.
+
+    A :exc:`binascii.Error` is raised if the input is incorrectly padded.
+
+    Characters that are not in the standard alphabet are discarded prior
+    to the padding check.
+    """
+    with _legacy_memory_view(s) as mv:
+        if not mv.c_contiguous:
+            msg = f"argument should be bytes, buffer or ASCII string, not {s.__class__.__name__!r}"
+            raise TypeError(msg)
+        if mv.format not in {"B", "b", "c"}:
+            msg = f"expected single byte elements, not {mv.format!r} from {s.__class__.__name__}"
+            raise TypeError(msg)
+        if mv.ndim != 1:
+            msg = f"expected 1-D data, not {mv.ndim}-D data from {s.__class__.__name__}"
+            raise TypeError(msg)
+        return b64decode(s)
+
+
+@contextlib.contextmanager
+def _legacy_memory_view(s: Buffer) -> Generator[memoryview, None, None]:
+    try:
+        mv = memoryview(s)
+    except TypeError:
+        msg = f"expected bytes-like object, not {s.__class__.__name__}"
+        raise TypeError(msg) from None
+    try:
+        yield mv
+    finally:
+        mv.release()
