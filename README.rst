@@ -87,66 +87,66 @@ Benchmark
 
 .. begin benchmark
 
-Running Python 3.15.3, Apple clang version 21.0.0 (clang-2100.4.1.1), macOS 27.2.1, Apple M1 Max
+Running Python 3.15.2, Apple clang version 21.0.0 (clang-2100.4.1.1), macOS 27.2.1, Apple M1 Max
 
 .. code::
 
-    pybase64 1.5.3 (C extension active - NEON)
+    pybase64 1.6.0 (C extension active - simdutf 9.5.1 - arm64)
     bench: altchars=None, validate=True, padded=True
-    pybase64.encodebytes:     6079 MB/s (135,696 bytes -> 183,309 bytes)
-    pybase64.b64encode:      17782 MB/s (135,696 bytes -> 180,928 bytes)
-    pybase64.b64decode:       9487 MB/s (180,928 bytes -> 135,696 bytes)
-    base64.encodebytes:       2373 MB/s (135,696 bytes -> 183,309 bytes)
-    base64.b64encode:         2625 MB/s (135,696 bytes -> 180,928 bytes)
-    base64.b64decode:         2634 MB/s (180,928 bytes -> 135,696 bytes)
+    pybase64.encodebytes:     7533 MB/s (135,696 bytes -> 183,309 bytes)
+    pybase64.b64encode:      17640 MB/s (135,696 bytes -> 180,928 bytes)
+    pybase64.b64decode:      10258 MB/s (180,928 bytes -> 135,696 bytes)
+    base64.encodebytes:       2321 MB/s (135,696 bytes -> 183,309 bytes)
+    base64.b64encode:         2137 MB/s (135,696 bytes -> 180,928 bytes)
+    base64.b64decode:         2555 MB/s (180,928 bytes -> 135,696 bytes)
     bench: altchars=None, validate=True, padded=False
-    pybase64.b64encode:      17740 MB/s (135,696 bytes -> 180,928 bytes)
-    pybase64.b64decode:       2467 MB/s (180,928 bytes -> 135,696 bytes)
-    base64.b64encode:         2659 MB/s (135,696 bytes -> 180,928 bytes)
-    base64.b64decode:         2633 MB/s (180,928 bytes -> 135,696 bytes)
+    pybase64.b64encode:      17054 MB/s (135,696 bytes -> 180,928 bytes)
+    pybase64.b64decode:      10151 MB/s (180,928 bytes -> 135,696 bytes)
+    base64.b64encode:         2609 MB/s (135,696 bytes -> 180,928 bytes)
+    base64.b64decode:         2554 MB/s (180,928 bytes -> 135,696 bytes)
     bench: altchars=None, ignorechars=b'', padded=False
-    pybase64.b64decode:       2507 MB/s (180,928 bytes -> 135,696 bytes)
-    base64.b64decode:         2632 MB/s (180,928 bytes -> 135,696 bytes)
-    bench: altchars=None, ignorechars=b'\n', padded=True
-    pybase64.b64decode:       2348 MB/s (183,308 bytes -> 135,696 bytes)
-    base64.b64decode:         2080 MB/s (183,308 bytes -> 135,696 bytes)
-    bench: altchars=None, ignorechars=b'\n', padded=False
-    pybase64.b64decode:       2344 MB/s (183,308 bytes -> 135,696 bytes)
-    base64.b64decode:         1938 MB/s (183,308 bytes -> 135,696 bytes)
+    pybase64.b64decode:      10348 MB/s (180,928 bytes -> 135,696 bytes)
+    base64.b64decode:         2639 MB/s (180,928 bytes -> 135,696 bytes)
+    bench: altchars=None, ignorechars=b' \t\x0c\r\n', padded=True
+    pybase64.b64decode:       8505 MB/s (183,308 bytes -> 135,696 bytes)
+    base64.b64decode:         2077 MB/s (183,308 bytes -> 135,696 bytes)
+    bench: altchars=None, ignorechars=b' \t\x0c\r\n', padded=False
+    pybase64.b64decode:       8298 MB/s (183,308 bytes -> 135,696 bytes)
+    base64.b64decode:         1942 MB/s (183,308 bytes -> 135,696 bytes)
     bench: altchars=None, validate=False, padded=True
-    pybase64.b64decode:       2351 MB/s (183,308 bytes -> 135,696 bytes)
-    base64.b64decode:         2032 MB/s (183,308 bytes -> 135,696 bytes)
+    pybase64.b64decode:       8545 MB/s (183,308 bytes -> 135,696 bytes)
+    base64.b64decode:         2023 MB/s (183,308 bytes -> 135,696 bytes)
     bench: altchars=None, validate=False, padded=False
-    pybase64.b64decode:       2342 MB/s (183,308 bytes -> 135,696 bytes)
-    base64.b64decode:         1954 MB/s (183,308 bytes -> 135,696 bytes)
+    pybase64.b64decode:       8522 MB/s (183,308 bytes -> 135,696 bytes)
+    base64.b64decode:         1976 MB/s (183,308 bytes -> 135,696 bytes)
     bench: altchars=b'-_', validate=True, padded=True
-    pybase64.b64encode:      10921 MB/s (135,696 bytes -> 180,928 bytes)
-    pybase64.b64decode:       6187 MB/s (180,928 bytes -> 135,696 bytes)
-    base64.b64encode:         2650 MB/s (135,696 bytes -> 180,928 bytes)
-    base64.b64decode:         1190 MB/s (180,928 bytes -> 135,696 bytes)
-    bench: altchars=b'-_', validate=True, padded=False
-    pybase64.b64encode:      10924 MB/s (135,696 bytes -> 180,928 bytes)
-    pybase64.b64decode:       2194 MB/s (180,928 bytes -> 135,696 bytes)
+    pybase64.b64encode:      17443 MB/s (135,696 bytes -> 180,928 bytes)
+    pybase64.b64decode:       6413 MB/s (180,928 bytes -> 135,696 bytes)
     base64.b64encode:         2649 MB/s (135,696 bytes -> 180,928 bytes)
     base64.b64decode:         1189 MB/s (180,928 bytes -> 135,696 bytes)
+    bench: altchars=b'-_', validate=True, padded=False
+    pybase64.b64encode:      17776 MB/s (135,696 bytes -> 180,928 bytes)
+    pybase64.b64decode:       6518 MB/s (180,928 bytes -> 135,696 bytes)
+    base64.b64encode:         2652 MB/s (135,696 bytes -> 180,928 bytes)
+    base64.b64decode:         1194 MB/s (180,928 bytes -> 135,696 bytes)
     bench: altchars=b'-_', ignorechars=b'', padded=True
-    pybase64.b64decode:       6185 MB/s (180,928 bytes -> 135,696 bytes)
-    base64.b64decode:         2623 MB/s (180,928 bytes -> 135,696 bytes)
+    pybase64.b64decode:      10384 MB/s (180,928 bytes -> 135,696 bytes)
+    base64.b64decode:         2628 MB/s (180,928 bytes -> 135,696 bytes)
     bench: altchars=b'-_', ignorechars=b'', padded=False
-    pybase64.b64decode:       2192 MB/s (180,928 bytes -> 135,696 bytes)
-    base64.b64decode:         2620 MB/s (180,928 bytes -> 135,696 bytes)
-    bench: altchars=b'-_', ignorechars=b'\n', padded=True
-    pybase64.b64decode:       2052 MB/s (183,308 bytes -> 135,696 bytes)
-    base64.b64decode:         2044 MB/s (183,308 bytes -> 135,696 bytes)
-    bench: altchars=b'-_', ignorechars=b'\n', padded=False
-    pybase64.b64decode:       2027 MB/s (183,308 bytes -> 135,696 bytes)
-    base64.b64decode:         1938 MB/s (183,308 bytes -> 135,696 bytes)
+    pybase64.b64decode:      10321 MB/s (180,928 bytes -> 135,696 bytes)
+    base64.b64decode:         2630 MB/s (180,928 bytes -> 135,696 bytes)
+    bench: altchars=b'-_', ignorechars=b' \t\x0c\r\n', padded=True
+    pybase64.b64decode:       8463 MB/s (183,308 bytes -> 135,696 bytes)
+    base64.b64decode:         2079 MB/s (183,308 bytes -> 135,696 bytes)
+    bench: altchars=b'-_', ignorechars=b' \t\x0c\r\n', padded=False
+    pybase64.b64decode:       8448 MB/s (183,308 bytes -> 135,696 bytes)
+    base64.b64decode:         1950 MB/s (183,308 bytes -> 135,696 bytes)
     bench: altchars=b'-_', validate=False, padded=True
-    pybase64.b64decode:       2059 MB/s (183,308 bytes -> 135,696 bytes)
-    base64.b64decode:         1045 MB/s (183,308 bytes -> 135,696 bytes)
+    pybase64.b64decode:       8467 MB/s (183,308 bytes -> 135,696 bytes)
+    base64.b64decode:         1050 MB/s (183,308 bytes -> 135,696 bytes)
     bench: altchars=b'-_', validate=False, padded=False
-    pybase64.b64decode:       2043 MB/s (183,308 bytes -> 135,696 bytes)
-    base64.b64decode:         1032 MB/s (183,308 bytes -> 135,696 bytes)
+    pybase64.b64decode:       8525 MB/s (183,308 bytes -> 135,696 bytes)
+    base64.b64decode:         1029 MB/s (183,308 bytes -> 135,696 bytes)
 
 .. end benchmark
 
