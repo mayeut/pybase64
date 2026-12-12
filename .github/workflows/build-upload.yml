@@ -45,10 +45,13 @@ jobs:
       fail-fast: false
       matrix:
         platform: ["linux"]
-        archs: ["x86_64, i686", "aarch64, armv7l", "ppc64le", "s390x", "riscv64"]
+        archs: ["x86_64", "aarch64, armv7l", "ppc64le", "s390x", "riscv64"]
         build: ["manylinux", "musllinux"]
-        runs-on: [ubuntu-24.04] # needs https://github.com/actions/runner-images/issues/14790 to be fixed to move to 26.04
+        runs-on: [ubuntu-26.04]
         include:
+          - platform: "linux"
+            archs: "i686"
+            runs-on: ubuntu-24.04 # needs https://github.com/actions/runner-images/issues/14790 to be fixed to move to 26.04
           - platform: "windows"
             archs: "AMD64"
             runs-on: windows-2022
