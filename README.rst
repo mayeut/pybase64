@@ -154,8 +154,13 @@ Running Python 3.15.3, Apple clang version 21.0.0 (clang-2100.4.1.1), macOS 27.2
 
 Changelog
 =========
-future
-------
+1.5.3
+-----
+- PyPy 3.12 wheels moved from ``pp312-pypy312_pp80`` to ``pp312-pypy312_pp81``
+- Release GIL conditionally (speed-up for small inputs)
+- Move helpers to the native extension (speed-up)
+- Use fastcall in the native extension (speed-up)
+- Do not use ``PyBytesWriter`` on Python 3.15+ in the native extension (speed-up)
 - Move to scikit-build-core build backend
 
 1.5.2
