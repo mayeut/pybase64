@@ -691,9 +691,6 @@ static PyObject* pybase64_encode_impl_core(PyObject* self, Py_buffer const* buff
     size_t groups_remainder;
     size_t out_len;
     PyObject* out_object;
-#if PY_VERSION_HEX >= 0x030f0000
-    PyBytesWriter* writer;
-#endif
     char* dst;
 
     if (wrapcol < 0) {
@@ -766,19 +763,11 @@ static PyObject* pybase64_encode_impl_core(PyObject* self, Py_buffer const* buff
         dst = (char*)PyUnicode_DATA(out_object);
     }
     else {
-#if PY_VERSION_HEX >= 0x030f0000
-        writer = PyBytesWriter_Create((Py_ssize_t)out_len);
-        if (writer == NULL) { /* GCOVR_EXCL_BR_WITHOUT_HIT: 1/2 */
-            return NULL; /* GCOVR_EXCL_LINE */
-        }
-        dst = PyBytesWriter_GetData(writer);
-#else
         out_object = PyBytes_FromStringAndSize(NULL, (Py_ssize_t)out_len);
         if (out_object == NULL) { /* GCOVR_EXCL_BR_WITHOUT_HIT: 1/2 */
             return NULL; /* GCOVR_EXCL_LINE */
         }
         dst = PyBytes_AS_STRING(out_object);
-#endif
     }
 
     /* not interacting with Python objects from here, release the GIL */
@@ -877,12 +866,6 @@ static PyObject* pybase64_encode_impl_core(PyObject* self, Py_buffer const* buff
 
     /* restore the GIL */
     PYBASE64_END_ALLOW_THREADS
-
-#if PY_VERSION_HEX >= 0x030f0000
-    if (!(flags & PYBASE64_FLAGS_ENCODE_AS_STRING)) {
-        out_object = PyBytesWriter_FinishWithPointer(writer, dst);
-    }
-#endif
 
     return out_object;
 }
@@ -985,29 +968,14 @@ static PyObject* get_ignorechars_buffer(PyObject* object, Py_buffer* buffer, cha
     PyObject* tmp_result = NULL;
     void* translate_dst;
     Py_buffer in_buffer = *buffer;
-#if PY_VERSION_HEX >= 0x030f0000
-    PyBytesWriter* writer = PyBytesWriter_Create(in_buffer.len);
-    if (writer == NULL) { /* GCOVR_EXCL_BR_WITHOUT_HIT: 1/2 */
-        goto END; /* GCOVR_EXCL_LINE */
-    }
-    translate_dst = PyBytesWriter_GetData(writer);
-#else
     tmp_result = PyBytes_FromStringAndSize(NULL, in_buffer.len);
     if (tmp_result == NULL) { /* GCOVR_EXCL_BR_WITHOUT_HIT: 1/2 */
         goto END; /* GCOVR_EXCL_LINE */
     }
     translate_dst = PyBytes_AS_STRING(tmp_result);
-#endif
 
     translate(in_buffer.buf, translate_dst, in_buffer.len, alphabet, NULL);
 
-#if PY_VERSION_HEX >= 0x030f0000
-    tmp_result = PyBytesWriter_Finish(writer);
-    writer = NULL;
-    if (tmp_result == NULL) { /* GCOVR_EXCL_BR_WITHOUT_HIT: 1/2 */
-        goto END; /* GCOVR_EXCL_LINE */
-    }
-#endif
     if (get_buffer(tmp_result, buffer, 0) != 0) { /* GCOVR_EXCL_BR_WITHOUT_HIT: 1/2 */
        goto END; /* GCOVR_EXCL_LINE */
     }
@@ -1015,9 +983,6 @@ static PyObject* get_ignorechars_buffer(PyObject* object, Py_buffer* buffer, cha
     tmp_result = NULL;
 END:
     Py_XDECREF(tmp_result);
-#if PY_VERSION_HEX >= 0x030f0000
-    PyBytesWriter_Discard(writer);
-#endif
     PyBuffer_Release(&in_buffer);
     return result;
 }
@@ -1033,9 +998,6 @@ static PyObject* pybase64_decode_impl_core(PyObject* self, PyObject* in_object, 
     size_t out_len;
     int fast_path;
     PyObject* out_object = NULL;
-#if PY_VERSION_HEX >= 0x030f0000
-    PyBytesWriter* writer = NULL;
-#endif
     const void* source = NULL;
     Py_ssize_t source_len;
     int source_use_buffer = 0;
@@ -1138,19 +1100,11 @@ static PyObject* pybase64_decode_impl_core(PyObject* self, PyObject* in_object, 
         PyObject* translate_object;
         char* translate_dst;
 
-#if PY_VERSION_HEX >= 0x030f0000
-        writer = PyBytesWriter_Create(source_len);
-        if (writer == NULL) { /* GCOVR_EXCL_BR_WITHOUT_HIT: 1/2 */
-            goto EXCEPT; /* GCOVR_EXCL_LINE */
-        }
-        translate_dst = PyBytesWriter_GetData(writer);
-#else
         translate_object = PyBytes_FromStringAndSize(NULL, source_len);
         if (translate_object == NULL) { /* GCOVR_EXCL_BR_WITHOUT_HIT: 1/2 */
             goto EXCEPT; /* GCOVR_EXCL_LINE */
         }
         translate_dst = PyBytes_AS_STRING(translate_object);
-#endif
 
         /* not interacting with Python objects from here, release the GIL */
         PYBASE64_BEGIN_ALLOW_THREADS(source_len)
@@ -1159,14 +1113,6 @@ static PyObject* pybase64_decode_impl_core(PyObject* self, PyObject* in_object, 
 
         /* restore the GIL */
         PYBASE64_END_ALLOW_THREADS
-
-#if PY_VERSION_HEX >= 0x030f0000
-        translate_object = PyBytesWriter_Finish(writer);
-        writer = NULL;
-        if (translate_object == NULL) { /* GCOVR_EXCL_BR_WITHOUT_HIT: 1/2 */
-            goto EXCEPT; /* GCOVR_EXCL_LINE */
-        }
-#endif
 
         assert(source_use_buffer); /* we always use a buffer when fast_path == 0 */
         PyBuffer_Release(&buffer);
@@ -1193,19 +1139,11 @@ static PyObject* pybase64_decode_impl_core(PyObject* self, PyObject* in_object, 
         dest = PyByteArray_AS_STRING(out_object);
     }
     else {
-#if PY_VERSION_HEX >= 0x030f0000
-        writer = PyBytesWriter_Create((Py_ssize_t)out_len);
-        if (writer == NULL) { /* GCOVR_EXCL_BR_WITHOUT_HIT: 1/2 */
-            goto EXCEPT; /* GCOVR_EXCL_LINE */
-        }
-        dest = PyBytesWriter_GetData(writer);
-#else
         out_object = PyBytes_FromStringAndSize(NULL, (Py_ssize_t)out_len);
         if (out_object == NULL) { /* GCOVR_EXCL_BR_WITHOUT_HIT: 1/2 */
             goto EXCEPT; /* GCOVR_EXCL_LINE */
         }
         dest = PyBytes_AS_STRING(out_object);
-#endif
     }
 
     if (!fast_path) {
@@ -1333,18 +1271,10 @@ static PyObject* pybase64_decode_impl_core(PyObject* self, PyObject* in_object, 
         PyByteArray_Resize(out_object, (Py_ssize_t)out_len);
     }
     else {
-#if PY_VERSION_HEX >= 0x030f0000
-        out_object = PyBytesWriter_FinishWithSize(writer, (Py_ssize_t)out_len);
-        /* writer = NULL; */
-#else
         _PyBytes_Resize(&out_object, (Py_ssize_t)out_len);
-#endif
     }
     goto FINALLY;
 EXCEPT:
-#if PY_VERSION_HEX >= 0x030f0000
-    PyBytesWriter_Discard(writer);
-#endif
     Py_XDECREF(out_object);
     out_object = NULL;
 FINALLY:
