@@ -1375,7 +1375,7 @@ static PyObject* decode_impl_core(PyObject* self, BufferOrStrInput& in, char con
                 constexpr uint64_t skip_mask = one << ' ' | one << '\t' | one << '\f' | one << '\r' | one << '\n';
                 uint64_t mask = 0;
                 for (size_t i = 0; i < ignorechars.size; ++i) {
-                    mask |= one << std::min(static_cast<int>(ignorechars.data[i]), 63);
+                    mask |= one << std::min(static_cast<int>(static_cast<unsigned char>(ignorechars.data[i])), 63);
                 }
                 try_simdutf = (mask & skip_mask) == skip_mask;
             }
@@ -1617,10 +1617,8 @@ static PyObject* _get_simd_paths_runtime(PyObject* self, PyObject* arg)
             /* GCOVR_EXCL_STOP */
         }
     }
-    PyObject* old_result = result;
     if (_PyTuple_Resize(&result, pos) != 0) { /* GCOVR_EXCL_BR_WITHOUT_HIT: 1/2 */
         /* GCOVR_EXCL_START */
-        Py_DECREF(old_result);
         return nullptr;
         /* GCOVR_EXCL_STOP */
     }
@@ -1678,8 +1676,8 @@ static PyObject* _set_simd_path(PyObject* self, PyObject* arg)
     }
     std::string_view name{data, static_cast<size_t>(size)};
     simdutf::implementation const* const implementation = implementations[name];
-    if (implementation == nullptr) {
-        return PyErr_Format(PyExc_LookupError, "can't find implementation %R", arg);
+    if (implementation == nullptr || !implementation->supported_by_runtime_system()) {
+        return PyErr_Format(PyExc_LookupError, "can't find a supported implementation %R", arg);
     }
 #if PY_VERSION_HEX >= 0x030d0000
     static PyMutex mutex = {0};

@@ -1038,7 +1038,7 @@ def test_simdutf_validation_noskip(
         with pytest.raises(BinAsciiError, match=match):
             dfn(vector, validate=True, padded=padded)
     else:
-        assert dfn(vector, validate=False, padded=padded) == b"" if empty else b"\x00\x00\x00"
+        assert dfn(vector, validate=False, padded=padded) == (b"" if empty else b"\x00\x00\x00")
 
 
 @param_decode_functions
