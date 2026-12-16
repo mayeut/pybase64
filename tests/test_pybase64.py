@@ -791,6 +791,8 @@ def test_b64encode_padded(efn: Encode, vector: bytes, expected: bytes, simd: int
         (b"Y=WJj", b"abc", False),
         (b"YW=Jj", b"abc", False),
         (b"YWJ=j", b"abc", False),
+        (b"AAAAAAAAAAAAYQ==", b"\x00\x00\x00\x00\x00\x00\x00\x00\x00a", False),
+        (b"AAAAAAAAAAAAYQ", b"\x00\x00\x00\x00\x00\x00\x00\x00\x00a", True),
     ],
 )
 @utils.param_simd
@@ -807,6 +809,8 @@ def test_b64decode_padded(
             dfn(vector, padded=False, validate=True)
         with pytest.raises(BinAsciiError):
             dfn(vector, padded=False, ignorechars=b"")
+        with pytest.raises(BinAsciiError):
+            dfn(vector, padded=False, ignorechars=b" \t\f\r\n")
     else:
         assert dfn(vector, padded=False, validate=True) == expected
         assert dfn(vector, padded=False, ignorechars=b"") == expected
@@ -1025,7 +1029,13 @@ def test_invalid_binascii_error(
 @pytest.mark.parametrize("altchars", [b"+/", b"-_"])
 @pytest.mark.parametrize(
     ("vector", "expected"),
-    [(b"", b""), (b"AA==", b"\x00"), (b"AAA=", b"\x00\x00"), (b"AAAA", b"\x00\x00\x00")],
+    [
+        (b"", b""),
+        (b"AA==", b"\x00"),
+        (b"AAA=", b"\x00\x00"),
+        (b"AAAA", b"\x00\x00\x00"),
+        (b"ABCD", b"\x00\x10\x83"),
+    ],
 )
 def test_canonical_valid(
     dfn: Decode,
@@ -1037,6 +1047,9 @@ def test_canonical_valid(
     utils.unused_args(simd)
     assert dfn(vector, altchars=altchars, validate=True, canonical=True) == expected
     assert dfn(vector, altchars=altchars, canonical=True) == expected
+    vector = bytes(v for v in vector if v != ord("="))
+    assert dfn(vector, altchars=altchars, validate=True, canonical=True, padded=False) == expected
+    assert dfn(vector, altchars=altchars, canonical=True, padded=False) == expected
 
 
 @param_decode_functions
