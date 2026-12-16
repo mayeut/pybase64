@@ -529,15 +529,14 @@ def test_cpu_detection(request: pytest.FixtureRequest) -> None:
     cpu = request.config.getoption("--sde-cpu", skip=True)
     assert {
         "p4p": ("fallback",),  # no simd
-        "mrm": ("fallback",),  # SSSE3
-        "pnr": ("fallback",),  # SSE41
         "nhm": ("westmere", "fallback"),  # SSE42
-        "snb": ("westmere", "fallback"),  # AVX
         "hsw": ("haswell", "westmere", "fallback"),  # AVX2
-        "skx": ("haswell", "westmere", "fallback"),  # AVX2
         "spr": ("icelake", "haswell", "westmere", "fallback"),  # AVX512VBMI
         "neon": ("arm64",),  # NEON
     }[cpu] == utils.simd_runtime_paths
+    if cpu == "hsw":
+        with pytest.raises(LookupError, match="icelake"):
+            pybase64._set_simd_path("icelake")  # type: ignore[attr-defined]
 
 
 @pytest.mark.pypi_distribution
