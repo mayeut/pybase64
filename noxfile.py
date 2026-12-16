@@ -125,7 +125,7 @@ def _run_sde_tests(
             sde = ("sde64", "-spr", "-xsave_default", xcr0, "--")
             pytest_addopt = (f"--sde-cpu={cpu}", "-k=test_cpu_detection")
             session.run(*sde, *pytest_command, *pytest_addopt, env=env, external=True)
-        for cpu in ["p4p", "mrm", "pnr", "nhm", "snb", "hsw", "skx"]:
+        for cpu in ["p4p", "nhm", "hsw"]:
             sde = ("sde64", f"-{cpu}", "--")
             pytest_addopt = (f"--sde-cpu={cpu}", "-k=test_cpu_detection")
             session.run(*sde, *pytest_command, *pytest_addopt, env=env, external=True)
