@@ -1,6 +1,12 @@
 cmake_minimum_required(VERSION 3.15...4.4)
 project(${SKBUILD_PROJECT_NAME} LANGUAGES C)
 
+if(SKBUILD_SOABI MATCHES "(iphone|appletv|watch|xr)(os|simulator)$")
+  foreach(lang IN ITEMS C)
+    set(CMAKE_SHARED_MODULE_CREATE_${lang}_FLAGS "${CMAKE_SHARED_LIBRARY_CREATE_${lang}_FLAGS}")
+  endforeach()
+endif()
+
 if(CMAKE_CROSSCOMPILING)
   find_package(Python COMPONENTS Development.Module REQUIRED)
 else()
