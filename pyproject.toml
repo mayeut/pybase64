@@ -166,6 +166,10 @@ before-build = "python -m pip install --platform=macosx_15_0_$(uname -m) --targe
 # Don't use hashed requirements for now
 test-groups = ["test"]
 test-requires = []
+repair-wheel-command = [
+    "tools/audit_ios_wheel.sh {wheel}",
+    "uv run --script tools/embed_sbom.py {dest_dir} {wheel}"
+]
 
 [[tool.cibuildwheel.overrides]]
 select = "*-pyodide*"

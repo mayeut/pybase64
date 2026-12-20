@@ -14,6 +14,12 @@ check_linker_flag(CXX "-static-libstdc++" HAVE_CXX_LINKER_FLAG_STATIC_STDLIBXX)
 cmake_dependent_option(PYBASE64_NO_STDLIBXX "disable libstdc++" OFF "HAVE_CXX_FLAG_NO_EXCEPTIONS AND HAVE_CXX_FLAG_NO_RTTI AND HAVE_CXX_LINKER_FLAG_NO_STDLIBXX" OFF)
 cmake_dependent_option(PYBASE64_STATIC_LINK "statically link support libraries" OFF "HAVE_CXX_LINKER_FLAG_STATIC_LIBGCC AND (HAVE_CXX_LINKER_FLAG_STATIC_STDLIBXX OR PYBASE64_NO_STDLIBXX)" OFF)
 
+if(SKBUILD_SOABI MATCHES "(iphone|appletv|watch|xr)(os|simulator)$")
+  foreach(lang IN ITEMS C)
+    set(CMAKE_SHARED_MODULE_CREATE_${lang}_FLAGS "${CMAKE_SHARED_LIBRARY_CREATE_${lang}_FLAGS}")
+  endforeach()
+endif()
+
 if(CMAKE_CROSSCOMPILING)
   find_package(Python COMPONENTS Development.Module REQUIRED)
 else()
