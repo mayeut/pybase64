@@ -157,6 +157,7 @@ Changelog
 1.5.4
 -----
 - Fix canonical=True on some valid inputs (revert to base64 to ``5d5074cb856b9a53fe64f04ddf47812a85f4fb5a``)
+- Fix iOS wheels not to use bundle (regression moving to scikit-build-core build backend)
 
 1.5.3
 -----
