@@ -1,3 +1,3 @@
 from __future__ import annotations
 
-_version = "1.5.3"
+_version = "1.5.4"
