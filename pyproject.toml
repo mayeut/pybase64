@@ -86,7 +86,7 @@ coverage = [
     "pytest-cov>=7",  # needed for coverage>=7.10
     "lxml<6.2.0 ; implementation_name == 'pypy' and python_version < '3.11'"
 ]
-# we don't support docs for python<3.12
+# we don't support docs for python<3.13
 docs = [
     "sphinx>=8",
     "furo>=2025.12.19",
@@ -253,5 +253,5 @@ required-version = ">=0.7.14"
 [tool.uv.dependency-groups]
 benchmark = { requires-python = ">=3.12" }
 coverage = { requires-python = ">=3.10" }
-docs = { requires-python = ">=3.12" }
+docs = { requires-python = ">=3.13" }
 nox = { requires-python = ">=3.11" }
