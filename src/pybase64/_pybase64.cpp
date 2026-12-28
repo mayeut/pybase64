@@ -1353,7 +1353,7 @@ static PyObject* decode_impl_core(PyObject* self, BufferOrStrInput& in, char con
     BufferInput ignorechars;
     int has_bad_char = 0;
     void (*translate_fn)(const char*, char*, size_t, const char*, int*) = &translate_deprecated;
-    simdutf::base64_options options = padded ? simdutf::base64_default : simdutf::base64_default_no_padding;
+    simdutf::base64_options options = simdutf::base64_default;
     if (ignorechars_object != nullptr) {
         if (!get_ignorechars_buffer(ignorechars_object, ignorechars, use_alphabet_for_ignore_chars ? alphabet : nullptr)) {
             return nullptr;
@@ -1361,7 +1361,7 @@ static PyObject* decode_impl_core(PyObject* self, BufferOrStrInput& in, char con
         if (user_ignorechars) {
             translate_fn = &translate;
             if ((ignorechars.size == 0) & (alphabet == url_alphabet)) {
-                options = padded ? simdutf::base64_url_with_padding : simdutf::base64_url;
+                options = simdutf::base64_url;
                 alphabet = nullptr;
             }
         }
@@ -1460,7 +1460,7 @@ static PyObject* decode_impl_core(PyObject* self, BufferOrStrInput& in, char con
             /* try with simdutf in default mode */
             AllowThreads _{in.size};
             if (alphabet != nullptr) {
-                options = padded ? simdutf::base64_url_with_padding : simdutf::base64_url;
+                options = simdutf::base64_url;
             }
             auto result = implementation->base64_to_binary(in.data, in.size, writer.data, options, lcho);
             validate_result_ignorechars(result, in.data, in.size, padded, canonical);
