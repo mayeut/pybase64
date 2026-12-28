@@ -1,4 +1,4 @@
-/* auto-generated on 2026-11-30 13:55:52 +0100. Do not edit! */
+/* auto-generated on 2026-12-19 04:30:39 -0500. Do not edit! */
 /* begin file src/simdutf.cpp */
 #include "simdutf.h"
 // Overridden by kernels that must clear the upper vector state before calling
@@ -12788,7 +12788,8 @@ namespace internal {
   (SIMDUTF_IMPLEMENTATION_ICELAKE + SIMDUTF_IMPLEMENTATION_HASWELL +           \
        SIMDUTF_IMPLEMENTATION_WESTMERE + SIMDUTF_IMPLEMENTATION_ARM64 +        \
        SIMDUTF_IMPLEMENTATION_PPC64 + SIMDUTF_IMPLEMENTATION_LSX +             \
-       SIMDUTF_IMPLEMENTATION_LASX + SIMDUTF_IMPLEMENTATION_FALLBACK ==        \
+       SIMDUTF_IMPLEMENTATION_LASX + SIMDUTF_IMPLEMENTATION_RVV +              \
+       SIMDUTF_IMPLEMENTATION_FALLBACK ==                                      \
    1)
 
 #if SIMDUTF_IMPLEMENTATION_ICELAKE
@@ -12914,6 +12915,9 @@ simdutf_really_inline static const implementation *get_single_implementation() {
   #endif
   #if SIMDUTF_IMPLEMENTATION_LSX
   get_lsx_singleton();
+  #endif
+  #if SIMDUTF_IMPLEMENTATION_RVV
+  get_rvv_singleton();
   #endif
   #if SIMDUTF_IMPLEMENTATION_FALLBACK
   get_fallback_singleton();
@@ -15168,11 +15172,33 @@ simdutf_really_inline size_t utf8_boundary_before(const char *input,
   if ((uint8_t(input[limit]) & 0xC0) != 0x80) {
     return limit;
   }
-  size_t i = limit;
-  while (i > 0 && (uint8_t(input[i]) & 0xC0) == 0x80) {
-    i--;
+  // A character has at most 3 continuation bytes. If input[limit - 3] through
+  // input[limit] are all continuation bytes, input[limit] belongs to no
+  // character: every character before it ends by limit - 1, so limit is a
+  // boundary. Scanning further back would make each call O(limit).
+  for (size_t i = limit; i > 0 && i + 3 > limit; i--) {
+    if ((uint8_t(input[i - 1]) & 0xC0) != 0x80) {
+      return i - 1;
+    }
   }
-  return i;
+  return limit;
+}
+
+template <endianness endian, bool write>
+simdutf_really_inline void
+replace_stray_continuations(const char *input, size_t length, size_t &pos,
+                            size_t &written, char16_t *utf16_output) noexcept {
+  // After an error, pos is on a character boundary, where each continuation
+  // byte is a maximal subpart of its own. Replacing the run here keeps it out
+  // of the kernels, whose setup scans backward over continuation bytes: one
+  // call per byte of the run would be quadratic.
+  while (pos < length && (uint8_t(input[pos]) & 0xC0) == 0x80) {
+    if constexpr (write) {
+      utf16_output[written] = scalar::utf16::replacement<endian>();
+    }
+    written += 1;
+    pos += 1;
+  }
 }
 
 template <endianness endian, bool write>
@@ -15243,6 +15269,8 @@ simdutf_really_inline result transcode_utf8_to_utf16_with_replacement(
             const size_t skip = scalar::utf8_to_utf16::maximal_subpart(
                 input + pos + valid_bytes, length - pos - valid_bytes);
             pos += valid_bytes + skip;
+            replace_stray_continuations<endian, write>(input, length, pos,
+                                                       written, utf16_output);
             // A broken character is several adjacent errors, each with an
             // empty valid prefix. Those must not send the rest of the input
             // down the scalar path. Only a short run of valid bytes counts.
@@ -15294,6 +15322,8 @@ simdutf_really_inline result transcode_utf8_to_utf16_with_replacement(
       short_prefixes += 1;
     }
     pos += skip;
+    replace_stray_continuations<endian, write>(input, length, pos, written,
+                                               utf16_output);
   }
   return result(first, written);
 }
@@ -15398,6 +15428,18 @@ utf16_length_from_utf8_with_replacement(const char *input,
       short_prefixes += 1;
     }
     pos = err + skip;
+    // Stray continuation bytes: one U+FFFD each, without a validation call
+    // per byte (see replace_stray_continuations).
+    while (pos < length && (uint8_t(input[pos]) & 0xC0) == 0x80) {
+      out.count += 1;
+      if (out.error_count < utf8_to_utf16_result::max_errors) {
+        out.error_offset[out.error_count] = pos;
+        out.error_count += 1;
+      } else {
+        out.more_errors = true;
+      }
+      pos += 1;
+    }
   }
   return out;
 }
@@ -16074,6 +16116,30 @@ simdutf_really_inline bool veq_non_zero(uint8x16_t v) {
   return any_lane_set(vreinterpretq_u16_u8(v));
 }
 
+// Plain loads and stores in place of vld2q_u8/vst2q_u8 follow rogue-unit by
+// Yagiz Nizipli (@anonrig): https://github.com/anonrig/rogue-unit
+template <endianness big_endian>
+simdutf_really_inline uint8x16_t utf16fix_high_bytes(uint8x16_t a,
+                                                     uint8x16_t b) {
+  if constexpr (big_endian == endianness::BIG) {
+    return vuzp1q_u8(a, b);
+  } else {
+    return vuzp2q_u8(a, b);
+  }
+}
+
+template <endianness big_endian>
+simdutf_really_inline uint8x16_t utf16fix_replacement_bytes() {
+  return vreinterpretq_u8_u16(
+      vdupq_n_u16(big_endian == endianness::BIG ? 0xfdff : 0xfffd));
+}
+
+template <endianness big_endian>
+simdutf_really_inline uint8x16_t utf16fix_high_bytes(const char16_t *in) {
+  const uint8_t *p = reinterpret_cast<const uint8_t *>(in);
+  return utf16fix_high_bytes<big_endian>(vld1q_u8(p), vld1q_u8(p + 16));
+}
+
 /*
  * Process one block of 16 characters.  If in_place is false,
  * copy the block from in to out.  If there is a sequencing
@@ -16085,25 +16151,20 @@ simdutf_really_inline bool veq_non_zero(uint8x16_t v) {
 template <endianness big_endian, bool inplace>
 void utf16fix_block(char16_t *out, const char16_t *in) {
   const char16_t replacement = scalar::utf16::replacement<big_endian>();
-  uint8x16x2_t lb, block;
-  uint8x16_t lb_masked, block_masked, lb_is_high, block_is_low;
-  uint8x16_t illseq;
+  const uint8_t *src = reinterpret_cast<const uint8_t *>(in);
+  uint8_t *dst = reinterpret_cast<uint8_t *>(out);
+  uint8x16_t block0 = vld1q_u8(src);
+  uint8x16_t block1 = vld1q_u8(src + 16);
+  uint8x16_t lb_hi = utf16fix_high_bytes<big_endian>(in - 1);
+  uint8x16_t block_hi = utf16fix_high_bytes<big_endian>(block0, block1);
+  uint8x16_t lb_masked = vandq_u8(lb_hi, vdupq_n_u8(0xfc));
+  uint8x16_t block_masked = vandq_u8(block_hi, vdupq_n_u8(0xfc));
+  uint8x16_t lb_is_high = vceqq_u8(lb_masked, vdupq_n_u8(0xd8));
+  uint8x16_t block_is_low = vceqq_u8(block_masked, vdupq_n_u8(0xdc));
 
-  constexpr int idx = !match_system(big_endian) ? 0 : 1;
-
-  /* TODO: compute lookback using shifts */
-  lb = vld2q_u8((const uint8_t *)(in - 1));
-  block = vld2q_u8((const uint8_t *)in);
-  lb_masked = vandq_u8(lb.val[idx], vdupq_n_u8(0xfc));
-  block_masked = vandq_u8(block.val[idx], vdupq_n_u8(0xfc));
-  lb_is_high = vceqq_u8(lb_masked, vdupq_n_u8(0xd8));
-  block_is_low = vceqq_u8(block_masked, vdupq_n_u8(0xdc));
-
-  illseq = veorq_u8(lb_is_high, block_is_low);
+  uint8x16_t illseq = veorq_u8(lb_is_high, block_is_low);
   if (veq_non_zero(illseq)) {
     uint8x16_t lb_illseq, block_illseq;
-    char16_t lbc;
-    int ill;
 
     /* compute the cause of the illegal sequencing */
     lb_illseq = vbicq_u8(lb_is_high, block_is_low);
@@ -16111,51 +16172,29 @@ void utf16fix_block(char16_t *out, const char16_t *in) {
                             vextq_u8(lb_illseq, vdupq_n_u8(0), 1));
 
     /* fix illegal sequencing in the lookback */
-    ill = vgetq_lane_u8(lb_illseq, 0);
-    lbc = out[-1];
-    out[-1] = ill ? replacement : lbc;
-
-    /* fix illegal sequencing in the main block */
-    if constexpr (!match_system(big_endian)) {
-      block.val[1] = vbslq_u8(block_illseq, vdupq_n_u8(0xfd), block.val[1]);
-      block.val[0] = vorrq_u8(block_illseq, block.val[0]);
-    } else {
-      block.val[0] = vbslq_u8(block_illseq, vdupq_n_u8(0xfd), block.val[0]);
-      block.val[1] = vorrq_u8(block_illseq, block.val[1]);
+    if (vgetq_lane_u8(lb_illseq, 0) != 0) {
+      out[-1] = replacement;
     }
 
-    vst2q_u8((uint8_t *)out, block);
-  } else if (!inplace) {
-    vst2q_u8((uint8_t *)out, block);
-  }
-}
+    /* fix illegal sequencing in the main block */
+    const uint8x16_t rep = utf16fix_replacement_bytes<big_endian>();
+    block0 = vbslq_u8(vzip1q_u8(block_illseq, block_illseq), rep, block0);
+    block1 = vbslq_u8(vzip2q_u8(block_illseq, block_illseq), rep, block1);
 
-template <endianness big_endian, bool inplace>
-uint8x16_t get_mismatch_copy(const char16_t *in, char16_t *out) {
-  constexpr int idx = !match_system(big_endian) ? 0 : 1;
-  uint8x16x2_t lb = vld2q_u8((const uint8_t *)(in - 1));
-  uint8x16x2_t block = vld2q_u8((const uint8_t *)in);
-  uint8x16_t lb_masked = vandq_u8(lb.val[idx], vdupq_n_u8(0xfc));
-  uint8x16_t block_masked = vandq_u8(block.val[idx], vdupq_n_u8(0xfc));
-  uint8x16_t lb_is_high = vceqq_u8(lb_masked, vdupq_n_u8(0xd8));
-  uint8x16_t block_is_low = vceqq_u8(block_masked, vdupq_n_u8(0xdc));
-  uint8x16_t illseq = veorq_u8(lb_is_high, block_is_low);
-  if (!inplace) {
-    vst2q_u8((uint8_t *)out, block);
+    vst1q_u8(dst, block0);
+    vst1q_u8(dst + 16, block1);
+  } else if (!inplace) {
+    vst1q_u8(dst, block0);
+    vst1q_u8(dst + 16, block1);
   }
-  return illseq;
 }
 
 simdutf_really_inline uint64_t get_mask(uint8x16_t illse0, uint8x16_t illse1,
                                         uint8x16_t illse2, uint8x16_t illse3) {
-#ifdef SIMDUTF_REGULAR_VISUAL_STUDIO
-  uint8x16_t bit_mask =
-      simdutf_make_uint8x16_t(0x01, 0x02, 0x4, 0x8, 0x10, 0x20, 0x40, 0x80,
-                              0x01, 0x02, 0x4, 0x8, 0x10, 0x20, 0x40, 0x80);
-#else
-  uint8x16_t bit_mask = {0x01, 0x02, 0x4, 0x8, 0x10, 0x20, 0x40, 0x80,
-                         0x01, 0x02, 0x4, 0x8, 0x10, 0x20, 0x40, 0x80};
-#endif
+  const uint8_t bit_mask_bytes[16] = {0x01, 0x02, 0x4,  0x8,  0x10, 0x20,
+                                      0x40, 0x80, 0x01, 0x02, 0x4,  0x8,
+                                      0x10, 0x20, 0x40, 0x80};
+  const uint8x16_t bit_mask = vld1q_u8(bit_mask_bytes);
   uint8x16_t sum0 =
       vpaddq_u8(vandq_u8(illse0, bit_mask), vandq_u8(illse1, bit_mask));
   uint8x16_t sum1 =
@@ -16170,76 +16209,165 @@ simdutf_really_inline uint64_t get_mask(uint8x16_t illse0, uint8x16_t illse1,
 // function might be faster than alternative implementations working on small
 // blocks of input.
 template <endianness big_endian, bool inplace>
-bool utf16fix_block64(char16_t *out, const char16_t *in) {
-  const char16_t replacement = scalar::utf16::replacement<big_endian>();
-
-  uint8x16_t illse0 = inplace ? get_mismatch_copy<big_endian, true>(in, out)
-                              : get_mismatch_copy<big_endian, false>(in, out);
-  uint8x16_t illse1 =
-      inplace ? get_mismatch_copy<big_endian, true>(in + 16, out + 16)
-              : get_mismatch_copy<big_endian, false>(in + 16, out + 16);
-  uint8x16_t illse2 =
-      inplace ? get_mismatch_copy<big_endian, true>(in + 32, out + 32)
-              : get_mismatch_copy<big_endian, false>(in + 32, out + 32);
-  uint8x16_t illse3 =
-      inplace ? get_mismatch_copy<big_endian, true>(in + 48, out + 48)
-              : get_mismatch_copy<big_endian, false>(in + 48, out + 48);
-  // this branch could be marked as unlikely:
+simdutf_really_inline void utf16fix_block64(char16_t *out, const char16_t *in,
+                                            uint8x16_t &prev_lead,
+                                            int &pair_blocks) {
+  const uint8_t *src = reinterpret_cast<const uint8_t *>(in);
+  const uint8x16_t b0 = vld1q_u8(src);
+  const uint8x16_t b1 = vld1q_u8(src + 16);
+  const uint8x16_t b2 = vld1q_u8(src + 32);
+  const uint8x16_t b3 = vld1q_u8(src + 48);
+  const uint8x16_t b4 = vld1q_u8(src + 64);
+  const uint8x16_t b5 = vld1q_u8(src + 80);
+  const uint8x16_t b6 = vld1q_u8(src + 96);
+  const uint8x16_t b7 = vld1q_u8(src + 112);
+  if (!inplace) {
+    uint8_t *dst = reinterpret_cast<uint8_t *>(out);
+    vst1q_u8(dst, b0);
+    vst1q_u8(dst + 16, b1);
+    vst1q_u8(dst + 32, b2);
+    vst1q_u8(dst + 48, b3);
+    vst1q_u8(dst + 64, b4);
+    vst1q_u8(dst + 80, b5);
+    vst1q_u8(dst + 96, b6);
+    vst1q_u8(dst + 112, b7);
+  }
+  const uint8x16_t h0 = utf16fix_high_bytes<big_endian>(b0, b1);
+  const uint8x16_t h1 = utf16fix_high_bytes<big_endian>(b2, b3);
+  const uint8x16_t h2 = utf16fix_high_bytes<big_endian>(b4, b5);
+  const uint8x16_t h3 = utf16fix_high_bytes<big_endian>(b6, b7);
+  const uint8x16_t v_d8 = vdupq_n_u8(0xd8);
+  if (pair_blocks == 0) {
+    const uint8x16_t carry = vextq_u8(prev_lead, vdupq_n_u8(0), 15);
+    const uint8x16_t smallest =
+        vminq_u8(vminq_u8(vsubq_u8(h0, v_d8), vsubq_u8(h1, v_d8)),
+                 vminq_u8(vsubq_u8(h2, v_d8), vsubq_u8(h3, v_d8)));
+    if (vminvq_u8(vminq_u8(smallest, vmvnq_u8(carry))) >= 8) {
+      prev_lead = vdupq_n_u8(0);
+      return;
+    }
+    pair_blocks = 8;
+  } else {
+    pair_blocks--;
+  }
+  const uint8x16_t v_fc = vdupq_n_u8(0xfc);
+  const uint8x16_t v_dc = vdupq_n_u8(0xdc);
+  const uint8x16_t top0 = vandq_u8(h0, v_fc);
+  const uint8x16_t top1 = vandq_u8(h1, v_fc);
+  const uint8x16_t top2 = vandq_u8(h2, v_fc);
+  const uint8x16_t top3 = vandq_u8(h3, v_fc);
+  const uint8x16_t lead0 = vceqq_u8(top0, v_d8);
+  const uint8x16_t lead1 = vceqq_u8(top1, v_d8);
+  const uint8x16_t lead2 = vceqq_u8(top2, v_d8);
+  const uint8x16_t lead3 = vceqq_u8(top3, v_d8);
+  const uint8x16_t low0 = vceqq_u8(top0, v_dc);
+  const uint8x16_t illse0 = veorq_u8(vextq_u8(prev_lead, lead0, 15), low0);
+  const uint8x16_t low1 = vceqq_u8(top1, v_dc);
+  const uint8x16_t illse1 = veorq_u8(vextq_u8(lead0, lead1, 15), low1);
+  const uint8x16_t low2 = vceqq_u8(top2, v_dc);
+  const uint8x16_t illse2 = veorq_u8(vextq_u8(lead1, lead2, 15), low2);
+  const uint8x16_t low3 = vceqq_u8(top3, v_dc);
+  const uint8x16_t illse3 = veorq_u8(vextq_u8(lead2, lead3, 15), low3);
+  prev_lead = lead3;
   if (veq_non_zero(
           vorrq_u8(vorrq_u8(illse0, illse1), vorrq_u8(illse2, illse3)))) {
+    const char16_t replacement = scalar::utf16::replacement<big_endian>();
     uint64_t matches = get_mask(illse0, illse1, illse2, illse3);
+    if (count_ones(matches) > 8) {
+      const uint8x16_t rep = utf16fix_replacement_bytes<big_endian>();
+      const uint8x16_t lone_low0 = vandq_u8(illse0, low0);
+      const uint8x16_t lone_low1 = vandq_u8(illse1, low1);
+      const uint8x16_t lone_low2 = vandq_u8(illse2, low2);
+      const uint8x16_t lone_low3 = vandq_u8(illse3, low3);
+      const uint8x16_t after_high0 = vbicq_u8(illse0, low0);
+      const uint8x16_t after_high1 = vbicq_u8(illse1, low1);
+      const uint8x16_t after_high2 = vbicq_u8(illse2, low2);
+      const uint8x16_t after_high3 = vbicq_u8(illse3, low3);
+      const uint8x16_t fix0 =
+          vorrq_u8(lone_low0, vextq_u8(after_high0, after_high1, 1));
+      const uint8x16_t fix1 =
+          vorrq_u8(lone_low1, vextq_u8(after_high1, after_high2, 1));
+      const uint8x16_t fix2 =
+          vorrq_u8(lone_low2, vextq_u8(after_high2, after_high3, 1));
+      const uint8x16_t fix3 =
+          vorrq_u8(lone_low3, vextq_u8(after_high3, vdupq_n_u8(0), 1));
+      if (vgetq_lane_u8(after_high0, 0) != 0) {
+        out[-1] = replacement;
+      }
+      uint8_t *dst = reinterpret_cast<uint8_t *>(out);
+      vst1q_u8(dst, vbslq_u8(vzip1q_u8(fix0, fix0), rep, b0));
+      vst1q_u8(dst + 16, vbslq_u8(vzip2q_u8(fix0, fix0), rep, b1));
+      vst1q_u8(dst + 32, vbslq_u8(vzip1q_u8(fix1, fix1), rep, b2));
+      vst1q_u8(dst + 48, vbslq_u8(vzip2q_u8(fix1, fix1), rep, b3));
+      vst1q_u8(dst + 64, vbslq_u8(vzip1q_u8(fix2, fix2), rep, b4));
+      vst1q_u8(dst + 80, vbslq_u8(vzip2q_u8(fix2, fix2), rep, b5));
+      vst1q_u8(dst + 96, vbslq_u8(vzip1q_u8(fix3, fix3), rep, b6));
+      vst1q_u8(dst + 112, vbslq_u8(vzip2q_u8(fix3, fix3), rep, b7));
+      return;
+    }
     // Given that ARM has a fast bitreverse instruction, we can
     // reverse once and then use clz to find the first bit set.
     // It is how it is done in simdjson and *might* be beneficial.
     //
     // We might also proceed in reverse to reduce the RAW hazard,
     // but it might require more instructions.
-
     while (matches != 0) {
       int r = trailing_zeroes(matches); // generates rbit + clz
       // Either we have a high surrogate followed by a non-low surrogate
       // or we have a low surrogate not preceded by a high surrogate.
-      bool is_high = scalar::utf16::is_high_surrogate<big_endian>(in[r - 1]);
-      out[r - is_high] = replacement;
+      bool is_low = scalar::utf16::is_low_surrogate<big_endian>(in[r]);
+      out[r - !is_low] = replacement;
       matches = clear_least_significant_bit(matches);
     }
-    return false;
   }
-  return true;
 }
 
 template <endianness big_endian>
 void utf16fix_neon_64bits(const char16_t *in, size_t n, char16_t *out) {
-  size_t i;
   const char16_t replacement = scalar::utf16::replacement<big_endian>();
   if (n < 17) {
     return scalar::utf16::to_well_formed_utf16<big_endian>(in, n, out);
   }
-  out[0] =
-      scalar::utf16::is_low_surrogate<big_endian>(in[0]) ? replacement : in[0];
-  i = 1;
+  size_t i = 0;
+  uint8x16_t prev_lead = vdupq_n_u8(0);
+  int pair_blocks = 0;
 
   /* duplicate code to have the compiler specialise utf16fix_block() */
   if (in == out) {
-    for (i = 1; i + 64 < n; i += 64) {
-      utf16fix_block64<big_endian, true>(out + i, in + i);
+    for (; i + 64 <= n; i += 64) {
+      utf16fix_block64<big_endian, true>(out + i, in + i, prev_lead,
+                                         pair_blocks);
     }
-
+    if (i == 0) {
+      out[0] = scalar::utf16::is_low_surrogate<big_endian>(in[0]) ? replacement
+                                                                  : in[0];
+      i = 1;
+    }
     for (; i + 16 < n; i += 16) {
       utf16fix_block<big_endian, true>(out + i, in + i);
     }
 
     /* tbd: find carry */
-    utf16fix_block<big_endian, true>(out + n - 16, in + n - 16);
+    if (i < n) {
+      utf16fix_block<big_endian, true>(out + n - 16, in + n - 16);
+    }
   } else {
-    for (i = 1; i + 64 < n; i += 64) {
-      utf16fix_block64<big_endian, false>(out + i, in + i);
+    for (; i + 64 <= n; i += 64) {
+      utf16fix_block64<big_endian, false>(out + i, in + i, prev_lead,
+                                          pair_blocks);
+    }
+    if (i == 0) {
+      out[0] = scalar::utf16::is_low_surrogate<big_endian>(in[0]) ? replacement
+                                                                  : in[0];
+      i = 1;
     }
     for (; i + 16 < n; i += 16) {
       utf16fix_block<big_endian, false>(out + i, in + i);
     }
 
-    utf16fix_block<big_endian, false>(out + n - 16, in + n - 16);
+    if (i < n) {
+      utf16fix_block<big_endian, false>(out + n - 16, in + n - 16);
+    }
   }
   out[n - 1] = scalar::utf16::is_high_surrogate<big_endian>(out[n - 1])
                    ? replacement
@@ -16250,71 +16378,158 @@ void utf16fix_neon_64bits(const char16_t *in, size_t n, char16_t *out) {
 #if SIMDUTF_FEATURE_UTF16 || SIMDUTF_FEATURE_DETECT_ENCODING
 /* begin file src/arm64/arm_validate_utf16.cpp */
 template <endianness big_endian>
+simdutf_really_inline bool arm_validate_utf16_last_block(const char16_t *start,
+                                                         const char16_t *end) {
+  const char16_t *input = end - 16;
+  const bool prev_is_lead =
+      input != start &&
+      (scalar::utf16::swap_if_needed<big_endian>(input[-1]) & 0xfc00) == 0xd800;
+  const uint8x16_t b0 = vld1q_u8(reinterpret_cast<const uint8_t *>(input));
+  const uint8x16_t b1 = vld1q_u8(reinterpret_cast<const uint8_t *>(input + 8));
+  const simd8<uint8_t> in =
+      big_endian == endianness::LITTLE ? vuzp2q_u8(b0, b1) : vuzp1q_u8(b0, b1);
+  const uint8x16_t top = in & simd8<uint8_t>::splat(0xfc);
+  const uint8x16_t lead = vceqq_u8(top, simd8<uint8_t>::splat(0xd8));
+  const uint8x16_t trail = vceqq_u8(top, simd8<uint8_t>::splat(0xdc));
+  const uint8x16_t prev = vdupq_n_u8(prev_is_lead ? 0xff : 0);
+  const uint8x16_t err = vorrq_u8(veorq_u8(vextq_u8(prev, lead, 15), trail),
+                                  vextq_u8(lead, vdupq_n_u8(0), 15));
+  return simd8<bool>(err).to_bitmask64() == 0;
+}
+
+template <endianness big_endian>
+simdutf_really_inline uint8x16_t arm_utf16_high_bytes(const char16_t *input) {
+  const uint8x16_t b0 = vld1q_u8(reinterpret_cast<const uint8_t *>(input));
+  const uint8x16_t b1 = vld1q_u8(reinterpret_cast<const uint8_t *>(input + 8));
+  return big_endian == endianness::LITTLE ? vuzp2q_u8(b0, b1)
+                                          : vuzp1q_u8(b0, b1);
+}
+
+template <endianness big_endian>
+simdutf_really_inline bool
+arm_utf16_no_surrogate_128(const char16_t *input, const uint8x16_t prev_lead) {
+  const uint8x16_t v_d8 = vdupq_n_u8(0xd8);
+  const uint8x16_t s0 = vsubq_u8(arm_utf16_high_bytes<big_endian>(input), v_d8);
+  const uint8x16_t s1 =
+      vsubq_u8(arm_utf16_high_bytes<big_endian>(input + 16), v_d8);
+  const uint8x16_t s2 =
+      vsubq_u8(arm_utf16_high_bytes<big_endian>(input + 32), v_d8);
+  const uint8x16_t s3 =
+      vsubq_u8(arm_utf16_high_bytes<big_endian>(input + 48), v_d8);
+  const uint8x16_t s4 =
+      vsubq_u8(arm_utf16_high_bytes<big_endian>(input + 64), v_d8);
+  const uint8x16_t s5 =
+      vsubq_u8(arm_utf16_high_bytes<big_endian>(input + 80), v_d8);
+  const uint8x16_t s6 =
+      vsubq_u8(arm_utf16_high_bytes<big_endian>(input + 96), v_d8);
+  const uint8x16_t s7 =
+      vsubq_u8(arm_utf16_high_bytes<big_endian>(input + 112), v_d8);
+  const uint8x16_t m0 = vminq_u8(vminq_u8(s0, s1), vminq_u8(s2, s3));
+  const uint8x16_t m1 = vminq_u8(vminq_u8(s4, s5), vminq_u8(s6, s7));
+  const uint8x16_t carry = vmvnq_u8(vextq_u8(prev_lead, vdupq_n_u8(0), 15));
+  return vminvq_u8(vminq_u8(vminq_u8(m0, m1), carry)) >= 8;
+}
+
+template <endianness big_endian>
+simdutf_really_inline uint8x16_t
+arm_utf16_pair_errors_64(const char16_t *input, uint8x16_t &prev_lead) {
+  const uint8x16_t v_d8 = vdupq_n_u8(0xd8);
+  const uint8x16_t v_fc = vdupq_n_u8(0xfc);
+  const uint8x16_t v_dc = vdupq_n_u8(0xdc);
+  const uint8x16_t top0 =
+      vandq_u8(arm_utf16_high_bytes<big_endian>(input), v_fc);
+  const uint8x16_t top1 =
+      vandq_u8(arm_utf16_high_bytes<big_endian>(input + 16), v_fc);
+  const uint8x16_t top2 =
+      vandq_u8(arm_utf16_high_bytes<big_endian>(input + 32), v_fc);
+  const uint8x16_t top3 =
+      vandq_u8(arm_utf16_high_bytes<big_endian>(input + 48), v_fc);
+  const uint8x16_t lead0 = vceqq_u8(top0, v_d8);
+  const uint8x16_t lead1 = vceqq_u8(top1, v_d8);
+  const uint8x16_t lead2 = vceqq_u8(top2, v_d8);
+  const uint8x16_t lead3 = vceqq_u8(top3, v_d8);
+  const uint8x16_t err = vorrq_u8(
+      vorrq_u8(veorq_u8(vextq_u8(prev_lead, lead0, 15), vceqq_u8(top0, v_dc)),
+               veorq_u8(vextq_u8(lead0, lead1, 15), vceqq_u8(top1, v_dc))),
+      vorrq_u8(veorq_u8(vextq_u8(lead1, lead2, 15), vceqq_u8(top2, v_dc)),
+               veorq_u8(vextq_u8(lead2, lead3, 15), vceqq_u8(top3, v_dc))));
+  prev_lead = lead3;
+  return err;
+}
+
+// Surrogate screening after https://github.com/anonrig/rogue-unit
+template <endianness big_endian>
+simdutf_really_inline const char16_t *
+arm_validate_utf16_blocks(const char16_t *input, const char16_t *limit,
+                          uint8x16_t &prev_lead) {
+  constexpr int pair_steps = 4;
+  while (limit - input >= 128) {
+    while (arm_utf16_no_surrogate_128<big_endian>(input, prev_lead)) {
+      prev_lead = vdupq_n_u8(0);
+      input += 128;
+      if (limit - input < 128) {
+        goto last_blocks;
+      }
+    }
+    for (int i = 0; i < pair_steps && limit - input >= 128; i++) {
+      uint8x16_t lead = prev_lead;
+      const uint8x16_t e0 = arm_utf16_pair_errors_64<big_endian>(input, lead);
+      const uint8x16_t e1 =
+          arm_utf16_pair_errors_64<big_endian>(input + 64, lead);
+      if (any_lane_set(vreinterpretq_u16_u8(vorrq_u8(e0, e1)))) {
+        return input;
+      }
+      prev_lead = lead;
+      input += 128;
+    }
+  }
+last_blocks:
+  if (limit - input >= 64) {
+    uint8x16_t lead = prev_lead;
+    const uint8x16_t err = arm_utf16_pair_errors_64<big_endian>(input, lead);
+    if (!any_lane_set(vreinterpretq_u16_u8(err))) {
+      prev_lead = lead;
+      input += 64;
+    }
+  }
+  return input;
+}
+
+template <endianness big_endian>
 const char16_t *arm_validate_utf16(const char16_t *input, size_t size) {
+  const char16_t *start = input;
   const char16_t *end = input + size;
   const auto v_d8 = simd8<uint8_t>::splat(0xd8);
-  const auto v_f8 = simd8<uint8_t>::splat(0xf8);
   const auto v_fc = simd8<uint8_t>::splat(0xfc);
   const auto v_dc = simd8<uint8_t>::splat(0xdc);
+  uint8x16_t prev_lead = vdupq_n_u8(0);
+  if (size >= 64) {
+    input = arm_validate_utf16_blocks<big_endian>(input, end, prev_lead);
+  }
   while (end - input >= 16) {
     // 0. Load data: since the validation takes into account only higher
     //    byte of each word, we compress the two vectors into one which
     //    consists only the higher bytes.
-    auto in0 = simd16<uint16_t>(input);
-    auto in1 =
-        simd16<uint16_t>(input + simd16<uint16_t>::SIZE / sizeof(char16_t));
-    if constexpr (!match_system(big_endian)) {
-      in0 = vreinterpretq_u16_u8(vrev16q_u8(vreinterpretq_u8_u16(in0)));
-      in1 = vreinterpretq_u16_u8(vrev16q_u8(vreinterpretq_u8_u16(in1)));
+    const uint8x16_t b0 = vld1q_u8(reinterpret_cast<const uint8_t *>(input));
+    const uint8x16_t b1 =
+        vld1q_u8(reinterpret_cast<const uint8_t *>(input + 8));
+    const simd8<uint8_t> in = big_endian == endianness::LITTLE
+                                  ? vuzp2q_u8(b0, b1)
+                                  : vuzp1q_u8(b0, b1);
+    const uint8x16_t top = in & v_fc;
+    const uint8x16_t lead = vceqq_u8(top, v_d8);
+    const uint8x16_t trail = vceqq_u8(top, v_dc);
+    const uint8x16_t err = veorq_u8(vextq_u8(prev_lead, lead, 15), trail);
+    if (simd8<bool>(err).to_bitmask64() != 0) {
+      return nullptr;
     }
-    const auto t0 = in0.shr<8>();
-    const auto t1 = in1.shr<8>();
-    const simd8<uint8_t> in = simd16<uint16_t>::pack(t0, t1);
-    // 1. Check whether we have any 0xD800..DFFF word (0b1101'1xxx'yyyy'yyyy).
-    const uint64_t surrogates_wordmask = ((in & v_f8) == v_d8).to_bitmask64();
-    if (surrogates_wordmask == 0) {
-      input += 16;
-    } else {
-      // 2. We have some surrogates that have to be distinguished:
-      //    - low  surrogates: 0b1101'10xx'yyyy'yyyy (0xD800..0xDBFF)
-      //    - high surrogates: 0b1101'11xx'yyyy'yyyy (0xDC00..0xDFFF)
-      //
-      //    Fact: high surrogate has 11th bit set (3rd bit in the higher word)
-
-      // V - non-surrogate code units
-      //     V = not surrogates_wordmask
-      const uint64_t V = ~surrogates_wordmask;
-
-      // H - word-mask for high surrogates: the six highest bits are 0b1101'11
-      const auto vH = ((in & v_fc) == v_dc);
-      const uint64_t H = vH.to_bitmask64();
-
-      // L - word mask for low surrogates
-      //     L = not H and surrogates_wordmask
-      const uint64_t L = ~H & surrogates_wordmask;
-
-      const uint64_t a =
-          L & (H >> 4); // A low surrogate must be followed by high one.
-                        // (A low surrogate placed in the 7th register's word
-                        // is an exception we handle.)
-      const uint64_t b =
-          a << 4; // Just mark that the opposite fact is hold,
-                  // thanks to that we have only two masks for valid case.
-      const uint64_t c = V | a | b; // Combine all the masks into the final one.
-      if (c == ~0ull) {
-        // The whole input register contains valid UTF-16, i.e.,
-        // either single code units or proper surrogate pairs.
-        input += 16;
-      } else if (c == 0xfffffffffffffffull) {
-        // The 15 lower code units of the input register contains valid UTF-16.
-        // The 15th word may be either a low or high surrogate. It the next
-        // iteration we 1) check if the low surrogate is followed by a high
-        // one, 2) reject sole high surrogate.
-        input += 15;
-      } else {
-        return nullptr;
-      }
-    }
+    prev_lead = lead;
+    input += 16;
+  }
+  const bool carry = vgetq_lane_u8(prev_lead, 15) != 0;
+  if (size >= 16 && (input != end || carry)) {
+    return arm_validate_utf16_last_block<big_endian>(start, end) ? end
+                                                                 : nullptr;
   }
   return input;
 }
@@ -16348,71 +16563,38 @@ const result arm_validate_utf16_with_errors(const char16_t *input,
   const char16_t *end = input + size;
 
   const auto v_d8 = simd8<uint8_t>::splat(0xd8);
-  const auto v_f8 = simd8<uint8_t>::splat(0xf8);
   const auto v_fc = simd8<uint8_t>::splat(0xfc);
   const auto v_dc = simd8<uint8_t>::splat(0xdc);
+  uint8x16_t prev_lead = vdupq_n_u8(0);
+  if (size > 64) {
+    input = arm_validate_utf16_blocks<big_endian>(input, end - 1, prev_lead);
+  }
   while (input + 16 < end) {
     // 0. Load data: since the validation takes into account only higher
     //    byte of each word, we compress the two vectors into one which
     //    consists only the higher bytes.
-    auto in0 = simd16<uint16_t>(input);
-    auto in1 =
-        simd16<uint16_t>(input + simd16<uint16_t>::SIZE / sizeof(char16_t));
-
-    if constexpr (!match_system(big_endian)) {
-      in0 = vreinterpretq_u16_u8(vrev16q_u8(vreinterpretq_u8_u16(in0)));
-      in1 = vreinterpretq_u16_u8(vrev16q_u8(vreinterpretq_u8_u16(in1)));
+    const uint8x16_t b0 = vld1q_u8(reinterpret_cast<const uint8_t *>(input));
+    const uint8x16_t b1 =
+        vld1q_u8(reinterpret_cast<const uint8_t *>(input + 8));
+    const simd8<uint8_t> in = big_endian == endianness::LITTLE
+                                  ? vuzp2q_u8(b0, b1)
+                                  : vuzp1q_u8(b0, b1);
+    const uint8x16_t top = in & v_fc;
+    const uint8x16_t lead = vceqq_u8(top, v_d8);
+    const uint8x16_t trail = vceqq_u8(top, v_dc);
+    const uint8x16_t err = veorq_u8(vextq_u8(prev_lead, lead, 15), trail);
+    if (simd8<bool>(err).to_bitmask64() != 0) {
+      return result(error_code::SURROGATE,
+                    (input - start) - (vgetq_lane_u8(prev_lead, 15) != 0));
     }
-    const auto t0 = in0.shr<8>();
-    const auto t1 = in1.shr<8>();
-    const simd8<uint8_t> in = simd16<uint16_t>::pack(t0, t1);
-    // 1. Check whether we have any 0xD800..DFFF word (0b1101'1xxx'yyyy'yyyy).
-    const uint64_t surrogates_wordmask = ((in & v_f8) == v_d8).to_bitmask64();
-    if (surrogates_wordmask == 0) {
-      input += 16;
-    } else {
-      // 2. We have some surrogates that have to be distinguished:
-      //    - low  surrogates: 0b1101'10xx'yyyy'yyyy (0xD800..0xDBFF)
-      //    - high surrogates: 0b1101'11xx'yyyy'yyyy (0xDC00..0xDFFF)
-      //
-      //    Fact: high surrogate has 11th bit set (3rd bit in the higher word)
-
-      // V - non-surrogate code units
-      //     V = not surrogates_wordmask
-      const uint64_t V = ~surrogates_wordmask;
-
-      // H - word-mask for high surrogates: the six highest bits are 0b1101'11
-      const auto vH = ((in & v_fc) == v_dc);
-      const uint64_t H = vH.to_bitmask64();
-
-      // L - word mask for low surrogates
-      //     L = not H and surrogates_wordmask
-      const uint64_t L = ~H & surrogates_wordmask;
-
-      const uint64_t a =
-          L & (H >> 4); // A low surrogate must be followed by high one.
-                        // (A low surrogate placed in the 7th register's word
-                        // is an exception we handle.)
-      const uint64_t b =
-          a << 4; // Just mark that the opposite fact is hold,
-                  // thanks to that we have only two masks for valid case.
-      const uint64_t c = V | a | b; // Combine all the masks into the final one.
-      if (c == ~0ull) {
-        // The whole input register contains valid UTF-16, i.e.,
-        // either single code units or proper surrogate pairs.
-        input += 16;
-      } else if (c == 0xfffffffffffffffull) {
-        // The 15 lower code units of the input register contains valid UTF-16.
-        // The 15th word may be either a low or high surrogate. It the next
-        // iteration we 1) check if the low surrogate is followed by a high
-        // one, 2) reject sole high surrogate.
-        input += 15;
-      } else {
-        return result(error_code::SURROGATE, input - start);
-      }
-    }
+    prev_lead = lead;
+    input += 16;
   }
-  return result(error_code::SUCCESS, input - start);
+  if (size >= 16 && arm_validate_utf16_last_block<big_endian>(start, end)) {
+    return result(error_code::SUCCESS, size);
+  }
+  return result(error_code::SUCCESS,
+                (input - start) - (vgetq_lane_u8(prev_lead, 15) != 0));
 }
 /* end file src/arm64/arm_validate_utf16.cpp */
 #endif // SIMDUTF_FEATURE_UTF16 || SIMDUTF_FEATURE_DETECT_ENCODING
@@ -16428,6 +16610,26 @@ const char32_t *arm_validate_utf32le(const char32_t *input, size_t size) {
   uint32x4_t currentmax = vmovq_n_u32(0x0);
   uint32x4_t currentoffsetmax = vmovq_n_u32(0x0);
 
+  auto has_error = [&]() {
+    const uint32x4_t too_large = vcgtq_u32(currentmax, standardmax);
+    const uint32x4_t surrogate = vcgtq_u32(currentoffsetmax, standardoffsetmax);
+    return any_lane_set(vreinterpretq_u16_u32(vorrq_u32(too_large, surrogate)));
+  };
+
+  while (end - input >= 256) {
+    for (size_t i = 0; i < 256; i += 4) {
+      const uint32x4_t in =
+          vld1q_u32(reinterpret_cast<const uint32_t *>(input + i));
+      currentmax = vmaxq_u32(in, currentmax);
+      currentoffsetmax = vmaxq_u32(vaddq_u32(in, offset), currentoffsetmax);
+    }
+    input += 256;
+    if (has_error()) {
+      return nullptr;
+    }
+    currentmax = vmovq_n_u32(0x0);
+    currentoffsetmax = vmovq_n_u32(0x0);
+  }
   while (end - input >= 4) {
     const uint32x4_t in = vld1q_u32(reinterpret_cast<const uint32_t *>(input));
     currentmax = vmaxq_u32(in, currentmax);
@@ -16435,9 +16637,7 @@ const char32_t *arm_validate_utf32le(const char32_t *input, size_t size) {
     input += 4;
   }
 
-  const uint32x4_t too_large = vcgtq_u32(currentmax, standardmax);
-  const uint32x4_t surrogate = vcgtq_u32(currentoffsetmax, standardoffsetmax);
-  if (any_lane_set(vreinterpretq_u16_u32(vorrq_u32(too_large, surrogate)))) {
+  if (has_error()) {
     return nullptr;
   }
 
@@ -16456,24 +16656,50 @@ const result arm_validate_utf32le_with_errors(const char32_t *input,
   uint32x4_t currentmax = vmovq_n_u32(0x0);
   uint32x4_t currentoffsetmax = vmovq_n_u32(0x0);
 
-  while (end - input >= 4) {
-    const uint32x4_t in = vld1q_u32(reinterpret_cast<const uint32_t *>(input));
-    currentmax = vmaxq_u32(in, currentmax);
-    currentoffsetmax = vmaxq_u32(vaddq_u32(in, offset), currentoffsetmax);
-
-    // Both accumulators are running maxima, so a single test per iteration is
-    // enough: we only need to tell the two error kinds apart once we know that
-    // one of them occurred.
+  // Run one chunk: accumulate maxima over chunk_size code points
+  // starting at chunk_start. Returns true and sets error on failure.
+  const auto test_chunk = [&](size_t chunk_size, const char32_t *chunk_start,
+                              result &error) -> bool {
+    for (size_t i = 0; i < chunk_size; i += 4) {
+      const uint32x4_t in =
+          vld1q_u32(reinterpret_cast<const uint32_t *>(chunk_start + i));
+      currentmax = vmaxq_u32(in, currentmax);
+      currentoffsetmax = vmaxq_u32(vaddq_u32(in, offset), currentoffsetmax);
+    }
     const uint32x4_t too_large = vcgtq_u32(currentmax, standardmax);
     const uint32x4_t surrogate = vcgtq_u32(currentoffsetmax, standardoffsetmax);
-    if (simdutf_unlikely(any_lane_set(
-            vreinterpretq_u16_u32(vorrq_u32(too_large, surrogate))))) {
-      if (any_lane_set(vreinterpretq_u16_u32(too_large))) {
-        return result(error_code::TOO_LARGE, input - start);
-      }
-      return result(error_code::SURROGATE, input - start);
+    if (!any_lane_set(vreinterpretq_u16_u32(vorrq_u32(too_large, surrogate)))) {
+      currentmax = vmovq_n_u32(0x0);
+      currentoffsetmax = vmovq_n_u32(0x0);
+      return false;
     }
+    error = any_lane_set(vreinterpretq_u16_u32(too_large))
+                ? result(error_code::TOO_LARGE, chunk_start - start)
+                : result(error_code::SURROGATE, chunk_start - start);
+    return true;
+  };
 
+  // fast path for early errors - test every 16 code points for the
+  // first 256, then once per 32.
+  size_t early = 256;
+  result error = result(error_code::SUCCESS, 0);
+  while (early >= 16 && end - input >= 16) {
+    if (test_chunk(16, input, error)) {
+      return error;
+    }
+    input += 16;
+    early -= 16;
+  }
+  while (end - input >= 32) {
+    if (test_chunk(32, input, error)) {
+      return error;
+    }
+    input += 32;
+  }
+  while (end - input >= 4) {
+    if (test_chunk(4, input, error)) {
+      return error;
+    }
     input += 4;
   }
 
@@ -16642,14 +16868,46 @@ simdutf_really_inline size_t convert_1_2_byte_utf8_to_latin1_16(
 #endif // SIMDUTF_FEATURE_UTF8 && SIMDUTF_FEATURE_LATIN1
 #if SIMDUTF_FEATURE_UTF8 && SIMDUTF_FEATURE_UTF16
 /* begin file src/arm64/arm_convert_utf8_to_utf16.cpp */
+// depends on "tables/utf8_to_latin1_tables.h"
+template <endianness big_endian>
+simdutf_really_inline size_t convert_1_2_byte_utf8_to_utf16_16(
+    const char *input, uint16_t leading_mask, char16_t *utf16_output) {
+  const uint8x16_t in = vld1q_u8(reinterpret_cast<const uint8_t *>(input));
+  const uint8x16_t next =
+      vld1q_u8(reinterpret_cast<const uint8_t *>(input + 1));
+  const uint8x16_t is_lead = vcgeq_u8(in, vdupq_n_u8(0xc0));
+  const uint8x16_t low = vbslq_u8(is_lead, vsliq_n_u8(next, in, 6), in);
+  const uint8x16_t high =
+      vandq_u8(vshrq_n_u8(in, 2), vandq_u8(is_lead, vdupq_n_u8(0x07)));
+  const uint8_t lo = uint8_t(leading_mask);
+  const uint8_t hi = uint8_t(leading_mask >> 8);
+  const uint8x16_t shuffle = vreinterpretq_u8_u64(vcombine_u64(
+      vcreate_u64(tables::utf8_to_latin1::pack_8[lo]),
+      vcreate_u64(tables::utf8_to_latin1::pack_8[hi] + 0x0808080808080808)));
+  const uint8x16_t low_packed = vqtbl1q_u8(low, shuffle);
+  const uint8x16_t high_packed = vqtbl1q_u8(high, shuffle);
+  uint8x16_t first, second;
+  if constexpr (match_system(big_endian)) {
+    first = vzip1q_u8(low_packed, high_packed);
+    second = vzip2q_u8(low_packed, high_packed);
+  } else {
+    first = vzip1q_u8(high_packed, low_packed);
+    second = vzip2q_u8(high_packed, low_packed);
+  }
+  const size_t lo_count = count_ones(lo);
+  vst1q_u8(reinterpret_cast<uint8_t *>(utf16_output), first);
+  vst1q_u8(reinterpret_cast<uint8_t *>(utf16_output + lo_count), second);
+  return lo_count + count_ones(hi);
+}
+
 // Convert up to 16 bytes from utf8 to utf16 using a mask indicating the
 // end of the code points. Only the least significant 12 bits of the mask
 // are accessed.
 // It returns how many bytes were consumed (up to 16, usually 12).
 template <endianness big_endian>
-size_t convert_masked_utf8_to_utf16(const char *input,
-                                    uint64_t utf8_end_of_code_point_mask,
-                                    char16_t *&utf16_output) {
+simdutf_really_inline size_t convert_masked_utf8_to_utf16(
+    const char *input, uint64_t utf8_end_of_code_point_mask,
+    char16_t *&utf16_output) {
   // we use an approach where we try to process up to 12 input bytes.
   // Why 12 input bytes and not 16? Because we are concerned with the size of
   // the lookup tables. Also 12 is nicely divisible by two and three.
@@ -17009,9 +17267,9 @@ simdutf_really_inline size_t arm64_utf16_length_from_utf8(const char *in,
 // end of the code points. Only the least significant 12 bits of the mask
 // are accessed.
 // It returns how many bytes were consumed (up to 12).
-size_t convert_masked_utf8_to_utf32(const char *input,
-                                    uint64_t utf8_end_of_code_point_mask,
-                                    char32_t *&utf32_out) {
+simdutf_really_inline size_t convert_masked_utf8_to_utf32(
+    const char *input, uint64_t utf8_end_of_code_point_mask,
+    char32_t *&utf32_out) {
   // we use an approach where we try to process up to 12 input bytes.
   // Why 12 input bytes and not 16? Because we are concerned with the size of
   // the lookup tables. Also 12 is nicely divisible by two and three.
@@ -18026,14 +18284,69 @@ arm_convert_utf16_to_utf8_with_errors(const char16_t *buf, size_t len,
 }
 
 template <endianness big_endian>
+simdutf_really_inline uint8x16_t arm64_add_extra_utf8_bytes(
+    uint8x16_t acc, const char16_t *in, const uint8x16x2_t &table) {
+  const uint8_t *src = reinterpret_cast<const uint8_t *>(in);
+  const uint8x16_t b0 = vld1q_u8(src);
+  const uint8x16_t b1 = vld1q_u8(src + 16);
+  const uint8x16_t even = vuzp1q_u8(b0, b1);
+  const uint8x16_t odd = vuzp2q_u8(b0, b1);
+  const uint8x16_t high = big_endian == endianness::BIG ? even : odd;
+  const uint8x16_t low = big_endian == endianness::BIG ? odd : even;
+  const uint8x16_t non_ascii = vorrq_u8(vandq_u8(low, vdupq_n_u8(0x80)), high);
+  acc = vsubq_u8(acc, vtstq_u8(non_ascii, non_ascii));
+  return vaddq_u8(acc, vqtbl2q_u8(table, vshrq_n_u8(high, 3)));
+}
+
+template <endianness big_endian>
+simdutf_really_inline size_t
+arm64_utf8_length_from_utf16_bytemask(const char16_t *in, size_t size);
+
+template <endianness big_endian>
+simdutf_never_inline size_t
+arm64_utf8_length_from_utf16_long(const char16_t *in, size_t size) {
+  const uint8_t table_bytes[32] = {0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+                                   1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+                                   1, 1, 1, 1, 1, 0, 1, 1, 1, 1};
+  const uint8x16x2_t table = {
+      {vld1q_u8(table_bytes), vld1q_u8(table_bytes + 16)}};
+  size_t count = 0;
+  size_t pos = 0;
+  while (size - pos >= 64) {
+    const size_t blocks = (std::min)((size - pos) / 64, size_t(127));
+    uint8x16_t acc0 = vdupq_n_u8(0);
+    uint8x16_t acc1 = vdupq_n_u8(0);
+    uint8x16_t acc2 = vdupq_n_u8(0);
+    uint8x16_t acc3 = vdupq_n_u8(0);
+    for (const size_t end = pos + blocks * 64; pos < end; pos += 64) {
+      acc0 = arm64_add_extra_utf8_bytes<big_endian>(acc0, in + pos, table);
+      acc1 = arm64_add_extra_utf8_bytes<big_endian>(acc1, in + pos + 16, table);
+      acc2 = arm64_add_extra_utf8_bytes<big_endian>(acc2, in + pos + 32, table);
+      acc3 = arm64_add_extra_utf8_bytes<big_endian>(acc3, in + pos + 48, table);
+    }
+    uint16x8_t sums = vpaddlq_u8(acc0);
+    sums = vpadalq_u8(sums, acc1);
+    sums = vpadalq_u8(sums, acc2);
+    sums = vpadalq_u8(sums, acc3);
+    count += vaddlvq_u16(sums);
+  }
+  return count + pos +
+         arm64_utf8_length_from_utf16_bytemask<big_endian>(in + pos,
+                                                           size - pos);
+}
+
+template <endianness big_endian>
 simdutf_really_inline size_t
 arm64_utf8_length_from_utf16_bytemask(const char16_t *in, size_t size) {
   constexpr size_t N =
       16; // we process 16 char16_t at a time, this is NEON specific
 
-  if (N + 1 > size) {
+  if (size < N) {
     return scalar::utf16::utf8_length_from_utf16<big_endian>(in, size);
   } // special case for short inputs
+  if (size >= 128) {
+    return arm64_utf8_length_from_utf16_long<big_endian>(in, size);
+  }
   size_t count = 0;
   const auto one = vmovq_n_u8(1);
 
@@ -18050,7 +18363,7 @@ arm64_utf8_length_from_utf16_bytemask(const char16_t *in, size_t size) {
     auto base_input = vld2q_u8(reinterpret_cast<const uint8_t *>(in + pos));
     //
     size_t idx = 1; // we use the second lane of the deinterleaved load
-    if constexpr (!match_system(big_endian)) {
+    if constexpr (big_endian == endianness::BIG) {
       idx = 0;
     }
     size_t idx_lsb = idx ^ 1;
@@ -18065,13 +18378,6 @@ arm64_utf8_length_from_utf16_bytemask(const char16_t *in, size_t size) {
     auto v_count = vaddq_u8(c1, c0);
     v_count = vaddq_u8(v_count, is_surrogate);
     count += vaddlvq_u8(v_count); // sum the counts in the vector
-    /////////
-    // The vaddlvq_u8 instruction could be slow on some hardware. We could
-    // consider various alternatives if that is an issue such as accumulating
-    // into a vector of uint16_t or uint8_t and summing only at the end or
-    // periodically. However, on fast chipsets, like Apple Silicon, it is
-    // likely fast enough, or even faster than alternatives.
-    /////////
   }
   count += pos;
   return count + scalar::utf16::utf8_length_from_utf16<big_endian>(in + pos,
@@ -18117,7 +18423,7 @@ arm64_utf8_length_from_utf16_with_replacement(const char16_t *in, size_t size) {
   }
   size_t pos = 0;
   size_t idx = 1;
-  if constexpr (!match_system(big_endian)) {
+  if constexpr (big_endian == endianness::BIG) {
     idx = 0;
   }
   const size_t idx_lsb = idx ^ 1;
@@ -18240,7 +18546,8 @@ arm64_utf8_length_from_utf16_with_replacement(const char16_t *in, size_t size) {
 /**
  * Insert a line feed character in the 16-byte input at index K in [0,16).
  */
-inline uint8x16_t insert_line_feed16(uint8x16_t input, size_t K) {
+simdutf_really_inline uint8x16_t insert_line_feed16(uint8x16_t input,
+                                                    size_t K) {
   static const uint8_t shuffle_masks[16][16] = {
       {15, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14},
       {0, 15, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14},
@@ -18274,8 +18581,10 @@ inline uint8x16_t insert_line_feed16(uint8x16_t input, size_t K) {
 // It can range from 0 to line_length (inclusive).
 // If offset == line_length, we need to insert a line feed before writing
 // anything.
-size_t write_output_with_line_feeds(uint8_t *dst, uint8x16_t src,
-                                    size_t line_length, size_t &offset) {
+simdutf_really_inline size_t write_output_with_line_feeds(uint8_t *dst,
+                                                          uint8x16_t src,
+                                                          size_t line_length,
+                                                          size_t &offset) {
   // Fast path: no need to insert line feeds
   // If we are at offset, we would write from [offset, offset + 16).
   // We need that line_length >= offset + 16.
@@ -18361,20 +18670,12 @@ size_t encode_base64_impl(char *dst, const char *src, size_t srclen,
     result.val[2] = vqtbl4q_u8(table, result.val[2]);
     result.val[3] = vqtbl4q_u8(table, result.val[3]);
     if (insert_line_feeds) {
-      if (line_length >= 64) { // fast path
+      if (line_length >= 64 &&
+          offset + 64 <= line_length) { // no line feed in this block
         vst4q_u8(out, result);
-        if (offset + 64 > line_length) {
-          size_t location_end = line_length - offset;
-          size_t to_move = 64 - location_end;
-          std::memmove(out + location_end + 1, out + location_end, to_move);
-          out[location_end] = '\n';
-          offset = to_move;
-          out += 64 + 1;
-        } else {
-          offset += 64;
-          out += 64;
-        }
-      } else { // slow path
+        offset += 64;
+        out += 64;
+      } else { // zip path with line feeds
         uint8x16x2_t Z0 = vzipq_u8(result.val[0], result.val[1]);
         uint8x16x2_t Z1 = vzipq_u8(result.val[2], result.val[3]);
         uint16x8x2_t Z2 = vzipq_u16(vreinterpretq_u16_u8(Z0.val[0]),
@@ -18411,20 +18712,11 @@ size_t encode_base64_impl(char *dst, const char *src, size_t srclen,
     result.val[2] = vqtbl4_u8(table, result.val[2]);
     result.val[3] = vqtbl4_u8(table, result.val[3]);
     if (insert_line_feeds) {
-      if (line_length >= 32) { // fast path
+      if (offset + 32 <= line_length) { // no line feed in this block
         vst4_u8(out, result);
-        if (offset + 32 > line_length) {
-          size_t location_end = line_length - offset;
-          size_t to_move = 32 - location_end;
-          std::memmove(out + location_end + 1, out + location_end, to_move);
-          out[location_end] = '\n';
-          offset = to_move;
-          out += 32 + 1;
-        } else {
-          offset += 32;
-          out += 32;
-        }
-      } else { // slow path
+        offset += 32;
+        out += 32;
+      } else { // zip path with line feeds
         uint8x8x2_t Z0 = vzip_u8(result.val[0], result.val[1]);
         uint8x8x2_t Z1 = vzip_u8(result.val[2], result.val[3]);
         uint16x4x2_t Z2 = vzip_u16(vreinterpret_u16_u8(Z0.val[0]),
@@ -19031,13 +19323,13 @@ compress_decode_base64(char *dst, const char_type *src, size_t srclen,
       if (badcharmask) {
         if (error && !ignore_garbage) {
           src -= 64;
+          const char_type *const block = src;
           while (src < srcend && scalar::base64::is_eight_byte(*src) &&
                  to_base64[uint8_t(*src)] <= 64) {
             src++;
           }
-          if (src < srcend) {
-            // should never happen
-          }
+          dst += scalar::base64::decode_quanta_before_error(
+              dst, buffer, bufferptr, block, src, to_base64);
           return {error_code::INVALID_BASE64_CHARACTER, size_t(src - srcinit),
                   size_t(dst - dstinit)};
         }
@@ -19133,6 +19425,8 @@ compress_decode_base64(char *dst, const char_type *src, size_t srclen,
       *bufferptr = char(val);
       if ((!scalar::base64::is_eight_byte(*src) || val > 64) &&
           !ignore_garbage) {
+        dst += scalar::base64::decode_quanta_before_error(
+            dst, buffer, bufferptr, src, src, to_base64);
         return {error_code::INVALID_BASE64_CHARACTER, size_t(src - srcinit),
                 size_t(dst - dstinit)};
       }
@@ -20513,30 +20807,39 @@ struct utf8_checker {
     this->error |= this->prev_incomplete;
   }
 
+  simdutf_really_inline void check_ascii_input() {
+    this->error |= this->prev_incomplete;
+  }
+
+  simdutf_really_inline void
+  check_non_ascii_input(const simd8x64<uint8_t> &input) {
+    // you might think that a for-loop would work, but under Visual Studio, it
+    // is not good enough.
+    static_assert((simd8x64<uint8_t>::NUM_CHUNKS == 2) ||
+                      (simd8x64<uint8_t>::NUM_CHUNKS == 4),
+                  "We support either two or four chunks per 64-byte block.");
+    if constexpr (simd8x64<uint8_t>::NUM_CHUNKS == 2) {
+      this->check_utf8_bytes(input.chunks[0], this->prev_input_block);
+      this->check_utf8_bytes(input.chunks[1], input.chunks[0]);
+    } else if constexpr (simd8x64<uint8_t>::NUM_CHUNKS == 4) {
+      this->check_utf8_bytes(input.chunks[0], this->prev_input_block);
+      this->check_utf8_bytes(input.chunks[1], input.chunks[0]);
+      this->check_utf8_bytes(input.chunks[2], input.chunks[1]);
+      this->check_utf8_bytes(input.chunks[3], input.chunks[2]);
+    }
+    this->prev_incomplete =
+        is_incomplete(input.chunks[simd8x64<uint8_t>::NUM_CHUNKS - 1]);
+    this->prev_input_block = input.chunks[simd8x64<uint8_t>::NUM_CHUNKS - 1];
+  }
+
   // Returns true if the whole 64-byte block was ASCII (like the icelake
   // checker). Callers that only validate can ignore the return value.
   simdutf_really_inline bool check_next_input(const simd8x64<uint8_t> &input) {
     if (simdutf_likely(is_ascii(input))) {
-      this->error |= this->prev_incomplete;
+      this->check_ascii_input();
       return true;
     } else {
-      // you might think that a for-loop would work, but under Visual Studio, it
-      // is not good enough.
-      static_assert((simd8x64<uint8_t>::NUM_CHUNKS == 2) ||
-                        (simd8x64<uint8_t>::NUM_CHUNKS == 4),
-                    "We support either two or four chunks per 64-byte block.");
-      if constexpr (simd8x64<uint8_t>::NUM_CHUNKS == 2) {
-        this->check_utf8_bytes(input.chunks[0], this->prev_input_block);
-        this->check_utf8_bytes(input.chunks[1], input.chunks[0]);
-      } else if constexpr (simd8x64<uint8_t>::NUM_CHUNKS == 4) {
-        this->check_utf8_bytes(input.chunks[0], this->prev_input_block);
-        this->check_utf8_bytes(input.chunks[1], input.chunks[0]);
-        this->check_utf8_bytes(input.chunks[2], input.chunks[1]);
-        this->check_utf8_bytes(input.chunks[3], input.chunks[2]);
-      }
-      this->prev_incomplete =
-          is_incomplete(input.chunks[simd8x64<uint8_t>::NUM_CHUNKS - 1]);
-      this->prev_input_block = input.chunks[simd8x64<uint8_t>::NUM_CHUNKS - 1];
+      this->check_non_ascii_input(input);
       return false;
     }
   }
@@ -20683,9 +20986,29 @@ bool generic_validate_utf8(const uint8_t *input, size_t length) {
   buf_block_reader<64> reader(input, length);
   size_t next_check = 1024;
   while (reader.has_full_block()) {
-    simd::simd8x64<uint8_t> in(reader.full_block());
-    if (!c.check_next_input(in) &&
-        simdutf_unlikely(reader.block_index() >= next_check)) {
+    if (is_ascii(simd::simd8x64<uint8_t>(reader.full_block()))) {
+      c.check_ascii_input();
+      reader.advance();
+      while (reader.has_full_block()) {
+        if (!is_ascii(simd::simd8x64<uint8_t>(reader.full_block()))) {
+          goto non_ascii;
+        }
+        reader.advance();
+        while (reader.block_index() + 128 < length) {
+          simd::simd8x64<uint8_t> pair(reader.full_block());
+          pair |= simd::simd8x64<uint8_t>(reader.full_block() + 64);
+          if (!is_ascii(pair)) {
+            break;
+          }
+          reader.advance();
+          reader.advance();
+        }
+      }
+      break;
+    }
+  non_ascii:
+    c.check_non_ascii_input(simd::simd8x64<uint8_t>(reader.full_block()));
+    if (simdutf_unlikely(reader.block_index() >= next_check)) {
       if (c.errors()) {
         return false;
       }
@@ -21040,6 +21363,38 @@ namespace {
 namespace utf8_to_utf16 {
 using namespace simd;
 
+// In valid UTF-8, a 3-byte or 4-byte character has two adjacent continuation
+// bytes unless it starts at byte 62 (a lead at byte 63 is left for the next
+// block). Invalid input is caught by the validation as usual.
+simdutf_really_inline bool
+is_1_2_byte_utf8_block(const char *in, uint64_t utf8_continuation_mask) {
+  return (utf8_continuation_mask & (utf8_continuation_mask >> 1)) == 0 &&
+         uint8_t(in[62]) < 0xe0;
+}
+
+// Converts a block with only 1-byte and 2-byte characters, 16 bytes at a
+// time. Each chunk can write up to 8 code units past its output. A lead byte
+// at position 63 is left for the next block, so blocks still start on a code
+// point.
+template <endianness endian>
+simdutf_really_inline size_t convert_1_2_byte_utf8_block_to_utf16(
+    const char *in, uint64_t utf8_leading_mask, char16_t *&utf16_output) {
+  size_t consumed = 64;
+  if (uint8_t(in[63]) >= 0xc0) {
+    utf8_leading_mask &= ~(uint64_t(1) << 63);
+    consumed = 63;
+  }
+  utf16_output += convert_1_2_byte_utf8_to_utf16_16<endian>(
+      in, uint16_t(utf8_leading_mask), utf16_output);
+  utf16_output += convert_1_2_byte_utf8_to_utf16_16<endian>(
+      in + 16, uint16_t(utf8_leading_mask >> 16), utf16_output);
+  utf16_output += convert_1_2_byte_utf8_to_utf16_16<endian>(
+      in + 32, uint16_t(utf8_leading_mask >> 32), utf16_output);
+  utf16_output += convert_1_2_byte_utf8_to_utf16_16<endian>(
+      in + 48, uint16_t(utf8_leading_mask >> 48), utf16_output);
+  return consumed;
+}
+
 simdutf_really_inline simd8<uint8_t>
 check_special_cases(const simd8<uint8_t> input, const simd8<uint8_t> prev1) {
   // Bit 0 = Too Short (lead byte/ASCII followed by lead byte/ASCII)
@@ -21249,6 +21604,11 @@ struct validating_transcoder {
           return 0; // error
         }
         uint64_t utf8_leading_mask = ~utf8_continuation_mask;
+        if (is_1_2_byte_utf8_block(in + pos, utf8_continuation_mask)) {
+          pos += convert_1_2_byte_utf8_block_to_utf16<endian>(
+              in + pos, utf8_leading_mask, utf16_output);
+          continue;
+        }
         uint64_t utf8_end_of_code_point_mask = utf8_leading_mask >> 1;
         // We process in blocks of up to 12 bytes except possibly
         // for fast paths which may process up to 16 bytes. For the
@@ -21354,6 +21714,11 @@ struct validating_transcoder {
           return res;
         }
         uint64_t utf8_leading_mask = ~utf8_continuation_mask;
+        if (is_1_2_byte_utf8_block(in + pos, utf8_continuation_mask)) {
+          pos += convert_1_2_byte_utf8_block_to_utf16<endian>(
+              in + pos, utf8_leading_mask, utf16_output);
+          continue;
+        }
         uint64_t utf8_end_of_code_point_mask = utf8_leading_mask >> 1;
         // We process in blocks of up to 12 bytes except possibly
         // for fast paths which may process up to 16 bytes. For the
@@ -21428,6 +21793,9 @@ simdutf_warn_unused size_t convert_valid(const char *input, size_t size,
   // generic directory.
   size_t pos = 0;
   char16_t *start{utf16_output};
+  // After a 1-byte/2-byte block, convert_1_2_byte_utf8_block_to_utf16 writes
+  // at most 5 code units past its output (the last 8 bytes hold at least 3
+  // leading bytes), and 16 valid bytes always give at least 6 code units.
   const size_t safety_margin = 16; // to avoid overruns!
   while (pos + 64 + safety_margin <= size) {
     // this loop could be unrolled further. For example, we could process the
@@ -21445,6 +21813,11 @@ simdutf_warn_unused size_t convert_valid(const char *input, size_t size,
       // -65 is 0b10111111 in two-complement's, so largest possible continuation
       // byte
       uint64_t utf8_leading_mask = ~utf8_continuation_mask;
+      if (is_1_2_byte_utf8_block(input + pos, utf8_continuation_mask)) {
+        pos += convert_1_2_byte_utf8_block_to_utf16<endian>(
+            input + pos, utf8_leading_mask, utf16_output);
+        continue;
+      }
       // The *start* of code points is not so useful, rather, we want the *end*
       // of code points.
       uint64_t utf8_end_of_code_point_mask = utf8_leading_mask >> 1;
@@ -22100,6 +22473,13 @@ count_code_points_bytemask(const char *in, size_t size) {
     }
   }
 
+  for (; pos + N <= size; pos += N) {
+    const auto input =
+        simd8<int8_t>::load(reinterpret_cast<const int8_t *>(in + pos));
+    local -= vector_u8(input > int8_t(-65));
+    iterations += 1;
+  }
+
   if (iterations > 0) {
     count += local.sum_bytes();
   }
@@ -22133,6 +22513,146 @@ utf16_length_from_utf8(const char *in, size_t size) {
 } // namespace simdutf
 /* end file src/generic/utf8.h */
 #endif // SIMDUTF_FEATURE_UTF8
+#if SIMDUTF_FEATURE_UTF8 && SIMDUTF_FEATURE_UTF32
+/* begin file src/generic/utf32.h */
+#include <limits>
+
+namespace simdutf {
+namespace arm64 {
+namespace {
+namespace utf32 {
+
+template <typename T> T min(T a, T b) { return a <= b ? a : b; }
+
+simdutf_really_inline size_t utf8_length_from_utf32(const char32_t *input,
+                                                    size_t length) {
+  using vector_u32 = simd32<uint32_t>;
+
+  const char32_t *start = input;
+
+  // we add up to three ones in a single iteration (see the vectorized loop in
+  // section #2 below)
+  const size_t max_increment = 3;
+
+  const size_t N = vector_u32::ELEMENTS;
+
+#if SIMDUTF_SIMD_HAS_UNSIGNED_CMP
+  const auto v_0000007f = vector_u32::splat(0x0000007f);
+  const auto v_000007ff = vector_u32::splat(0x000007ff);
+  const auto v_0000ffff = vector_u32::splat(0x0000ffff);
+#else
+  const auto v_ffffff80 = vector_u32::splat(0xffffff80);
+  const auto v_fffff800 = vector_u32::splat(0xfffff800);
+  const auto v_ffff0000 = vector_u32::splat(0xffff0000);
+  const auto one = vector_u32::splat(1);
+#endif // SIMDUTF_SIMD_HAS_UNSIGNED_CMP
+
+  size_t counter = 0;
+
+  // 1. vectorized loop unrolled 4 times
+  {
+    // we use vector of uint32 counters, this is why this limit is used
+    const size_t max_iterations =
+        std::numeric_limits<uint32_t>::max() / (max_increment * 4);
+    size_t blocks = length / (N * 4);
+    length -= blocks * (N * 4);
+    while (blocks != 0) {
+      const size_t iterations = min(blocks, max_iterations);
+      blocks -= iterations;
+
+      simd32<uint32_t> acc = vector_u32::zero();
+      for (size_t i = 0; i < iterations; i++) {
+        const auto in0 = vector_u32(input + 0 * N);
+        const auto in1 = vector_u32(input + 1 * N);
+        const auto in2 = vector_u32(input + 2 * N);
+        const auto in3 = vector_u32(input + 3 * N);
+
+#if SIMDUTF_SIMD_HAS_UNSIGNED_CMP
+        acc -= as_vector_u32(in0 > v_0000007f);
+        acc -= as_vector_u32(in1 > v_0000007f);
+        acc -= as_vector_u32(in2 > v_0000007f);
+        acc -= as_vector_u32(in3 > v_0000007f);
+
+        acc -= as_vector_u32(in0 > v_000007ff);
+        acc -= as_vector_u32(in1 > v_000007ff);
+        acc -= as_vector_u32(in2 > v_000007ff);
+        acc -= as_vector_u32(in3 > v_000007ff);
+
+        acc -= as_vector_u32(in0 > v_0000ffff);
+        acc -= as_vector_u32(in1 > v_0000ffff);
+        acc -= as_vector_u32(in2 > v_0000ffff);
+        acc -= as_vector_u32(in3 > v_0000ffff);
+#else
+        acc += min(one, in0 & v_ffffff80);
+        acc += min(one, in1 & v_ffffff80);
+        acc += min(one, in2 & v_ffffff80);
+        acc += min(one, in3 & v_ffffff80);
+
+        acc += min(one, in0 & v_fffff800);
+        acc += min(one, in1 & v_fffff800);
+        acc += min(one, in2 & v_fffff800);
+        acc += min(one, in3 & v_fffff800);
+
+        acc += min(one, in0 & v_ffff0000);
+        acc += min(one, in1 & v_ffff0000);
+        acc += min(one, in2 & v_ffff0000);
+        acc += min(one, in3 & v_ffff0000);
+#endif // SIMDUTF_SIMD_HAS_UNSIGNED_CMP
+
+        input += 4 * N;
+      }
+
+      counter += acc.sum();
+    }
+  }
+
+  // 2. vectorized loop for tail
+  {
+    const size_t max_iterations =
+        std::numeric_limits<uint32_t>::max() / max_increment;
+    size_t blocks = length / N;
+    length -= blocks * N;
+    while (blocks != 0) {
+      const size_t iterations = min(blocks, max_iterations);
+      blocks -= iterations;
+
+      auto acc = vector_u32::zero();
+      for (size_t i = 0; i < iterations; i++) {
+        const auto in = vector_u32(input);
+
+#if SIMDUTF_SIMD_HAS_UNSIGNED_CMP
+        acc -= as_vector_u32(in > v_0000007f);
+        acc -= as_vector_u32(in > v_000007ff);
+        acc -= as_vector_u32(in > v_0000ffff);
+#else
+        acc += min(one, in & v_ffffff80);
+        acc += min(one, in & v_fffff800);
+        acc += min(one, in & v_ffff0000);
+#endif // SIMDUTF_SIMD_HAS_UNSIGNED_CMP
+
+        input += N;
+      }
+
+      counter += acc.sum();
+    }
+  }
+
+  const size_t consumed = input - start;
+  if (consumed != 0) {
+    // We don't count 0th bytes in the vectorized loops above, this
+    // is why we need to count them in the end.
+    counter += consumed;
+  }
+
+  return counter + scalar::utf32::utf8_length_from_utf32(input, length);
+}
+
+} // namespace utf32
+} // unnamed namespace
+} // namespace arm64
+} // namespace simdutf
+/* end file src/generic/utf32.h */
+#endif // SIMDUTF_FEATURE_UTF8 && SIMDUTF_FEATURE_UTF32
 #if SIMDUTF_FEATURE_UTF8 && SIMDUTF_FEATURE_LATIN1
   // transcoding from UTF-8 to Latin 1
 /* begin file src/generic/utf8_to_latin1/utf8_to_latin1.h */
@@ -23815,7 +24335,56 @@ simdutf_warn_unused size_t implementation::count_utf16be(
 #if SIMDUTF_FEATURE_UTF8
 simdutf_warn_unused size_t
 implementation::count_utf8(const char *input, size_t length) const noexcept {
-  return utf8::count_code_points(input, length);
+  const int8x16_t cont_threshold = vdupq_n_s8(-65);
+  size_t pos = 0;
+  size_t count = 0;
+  while (pos + 16 <= length) {
+    // a drained lane grows by at most 1 per chunk, so capping at 124
+    // chunks so every lane stays within int8_t range.
+    const size_t max_blocks = 124;
+    size_t blocks = (length - pos) / 16;
+    if (blocks > max_blocks) {
+      blocks = max_blocks;
+    }
+    const size_t chunk_end = pos + blocks * 16;
+    int8x16_t acc1 = vdupq_n_s8(0);
+    int8x16_t acc2 = vdupq_n_s8(0);
+    int8x16_t acc3 = vdupq_n_s8(0);
+    int8x16_t acc4 = vdupq_n_s8(0);
+    while (pos + 64 <= chunk_end) {
+      const uint8x16_t in0 =
+          vld1q_u8(reinterpret_cast<const uint8_t *>(input + pos));
+      const uint8x16_t in1 =
+          vld1q_u8(reinterpret_cast<const uint8_t *>(input + pos + 16));
+      const uint8x16_t in2 =
+          vld1q_u8(reinterpret_cast<const uint8_t *>(input + pos + 32));
+      const uint8x16_t in3 =
+          vld1q_u8(reinterpret_cast<const uint8_t *>(input + pos + 48));
+      // adding the negative compare mask subtracts 1 from each lane whose
+      // byte is a continuation byte.
+      acc1 = vaddq_s8(acc1, vreinterpretq_s8_u8(vcleq_s8(
+                                vreinterpretq_s8_u8(in0), cont_threshold)));
+      acc2 = vaddq_s8(acc2, vreinterpretq_s8_u8(vcleq_s8(
+                                vreinterpretq_s8_u8(in1), cont_threshold)));
+      acc3 = vaddq_s8(acc3, vreinterpretq_s8_u8(vcleq_s8(
+                                vreinterpretq_s8_u8(in2), cont_threshold)));
+      acc4 = vaddq_s8(acc4, vreinterpretq_s8_u8(vcleq_s8(
+                                vreinterpretq_s8_u8(in3), cont_threshold)));
+      pos += 64;
+    }
+    while (pos < chunk_end) {
+      const uint8x16_t in =
+          vld1q_u8(reinterpret_cast<const uint8_t *>(input + pos));
+      acc1 = vaddq_s8(acc1, vreinterpretq_s8_u8(vcleq_s8(
+                                vreinterpretq_s8_u8(in), cont_threshold)));
+      pos += 16;
+    }
+    const int8x16_t total =
+        vaddq_s8(vaddq_s8(acc1, acc2), vaddq_s8(acc3, acc4));
+    count +=
+        (chunk_end - (pos - blocks * 16)) - size_t(-int(vaddlvq_s8(total)));
+  }
+  return count + scalar::utf8::count_code_points(input + pos, length - pos);
 }
 simdutf_warn_unused utf8_result implementation::validate_utf8_with_counts(
     const char *buf, size_t len) const noexcept {
@@ -23834,25 +24403,91 @@ simdutf_warn_unused size_t implementation::latin1_length_from_utf8(
 #if SIMDUTF_FEATURE_UTF8 && SIMDUTF_FEATURE_LATIN1
 simdutf_warn_unused size_t implementation::utf8_length_from_latin1(
     const char *input, size_t length) const noexcept {
-  // See
+  // based on the shift-accumulate variants in Lemire's blog post:
   // https://lemire.me/blog/2023/05/15/computing-the-utf-8-size-of-a-latin-1-string-quickly-arm-neon-edition/
-  // credit to Pete Cawley
+  // each lane counts at most 1 per iteration, so batches cap at 255.
   const uint8_t *data = reinterpret_cast<const uint8_t *>(input);
-  uint64_t result = 0;
-  const int lanes = sizeof(uint8x16_t);
-  uint8_t rem = length % lanes;
-  const uint8_t *simd_end = data + (length / lanes) * lanes;
-  const uint8x16_t threshold = vdupq_n_u8(0x80);
-  for (; data < simd_end; data += lanes) {
-    // load 16 bytes
-    uint8x16_t input_vec = vld1q_u8(data);
-    // compare to threshold (0x80)
-    uint8x16_t withhighbit = vcgeq_u8(input_vec, threshold);
-    // vertical addition
-    result -= vaddvq_s8(vreinterpretq_s8_u8(withhighbit));
+  const uint8_t *end = data + length;
+  size_t result = length;
+  while (size_t(end - data) >= 192) {
+    // eight shift-accumulate accumulators plus four
+    // compare/subtract accumulators as USRA is single-pipe on
+    // Neoverse (from the comments on blog)
+    uint8x16_t acc1 = vdupq_n_u8(0), acc2 = vdupq_n_u8(0), acc3 = vdupq_n_u8(0),
+               acc4 = vdupq_n_u8(0), acc5 = vdupq_n_u8(0), acc6 = vdupq_n_u8(0),
+               acc7 = vdupq_n_u8(0), acc8 = vdupq_n_u8(0), acc9 = vdupq_n_u8(0),
+               acc10 = vdupq_n_u8(0), acc11 = vdupq_n_u8(0),
+               acc12 = vdupq_n_u8(0);
+    size_t iterations = size_t(end - data) / 192;
+    if (iterations > 255) {
+      iterations = 255;
+    }
+    for (size_t i = 0; i < iterations; i++) {
+      acc1 = vsraq_n_u8(acc1, vld1q_u8(data), 7);
+      acc2 = vsraq_n_u8(acc2, vld1q_u8(data + 16), 7);
+      acc3 = vsraq_n_u8(acc3, vld1q_u8(data + 32), 7);
+      acc4 = vsraq_n_u8(acc4, vld1q_u8(data + 48), 7);
+      acc5 = vsraq_n_u8(acc5, vld1q_u8(data + 64), 7);
+      acc6 = vsraq_n_u8(acc6, vld1q_u8(data + 80), 7);
+      acc7 = vsraq_n_u8(acc7, vld1q_u8(data + 96), 7);
+      acc8 = vsraq_n_u8(acc8, vld1q_u8(data + 112), 7);
+      acc9 = vsubq_u8(acc9, vcltzq_s8(vld1q_s8(
+                                reinterpret_cast<const int8_t *>(data + 128))));
+      acc10 = vsubq_u8(
+          acc10,
+          vcltzq_s8(vld1q_s8(reinterpret_cast<const int8_t *>(data + 144))));
+      acc11 = vsubq_u8(
+          acc11,
+          vcltzq_s8(vld1q_s8(reinterpret_cast<const int8_t *>(data + 160))));
+      acc12 = vsubq_u8(
+          acc12,
+          vcltzq_s8(vld1q_s8(reinterpret_cast<const int8_t *>(data + 176))));
+      data += 192;
+    }
+    uint16x8_t sum1 = vpaddlq_u8(acc1), sum2 = vpaddlq_u8(acc2),
+               sum3 = vpaddlq_u8(acc3), sum4 = vpaddlq_u8(acc4),
+               sum5 = vpaddlq_u8(acc5), sum6 = vpaddlq_u8(acc6),
+               sum7 = vpaddlq_u8(acc7), sum8 = vpaddlq_u8(acc8),
+               sum9 = vpaddlq_u8(acc9), sum10 = vpaddlq_u8(acc10),
+               sum11 = vpaddlq_u8(acc11), sum12 = vpaddlq_u8(acc12);
+    sum1 = vaddq_u16(sum1, sum2);
+    sum3 = vaddq_u16(sum3, sum4);
+    sum5 = vaddq_u16(sum5, sum6);
+    sum7 = vaddq_u16(sum7, sum8);
+    sum9 = vaddq_u16(sum9, sum10);
+    sum11 = vaddq_u16(sum11, sum12);
+    sum1 = vaddq_u16(vaddq_u16(sum1, sum3), vaddq_u16(sum5, sum7));
+    sum1 = vaddq_u16(sum1, vaddq_u16(sum9, sum11));
+    result += vaddvq_u16(sum1);
   }
-  return result + (length / lanes) * lanes +
-         scalar::latin1::utf8_length_from_latin1((const char *)simd_end, rem);
+  while (size_t(end - data) >= 64) {
+    uint8x16_t acc1 = vdupq_n_u8(0), acc2 = vdupq_n_u8(0), acc3 = vdupq_n_u8(0),
+               acc4 = vdupq_n_u8(0);
+    size_t iterations = size_t(end - data) / 64;
+    if (iterations > 255) {
+      iterations = 255;
+    }
+    for (size_t i = 0; i < iterations; i++) {
+      acc1 = vsraq_n_u8(acc1, vld1q_u8(data), 7);
+      acc2 = vsraq_n_u8(acc2, vld1q_u8(data + 16), 7);
+      acc3 = vsraq_n_u8(acc3, vld1q_u8(data + 32), 7);
+      acc4 = vsraq_n_u8(acc4, vld1q_u8(data + 48), 7);
+      data += 64;
+    }
+    uint16x8_t sum1 = vpaddlq_u8(acc1), sum2 = vpaddlq_u8(acc2);
+    sum1 = vpadalq_u8(sum1, acc3);
+    sum2 = vpadalq_u8(sum2, acc4);
+    result += vaddvq_u16(vaddq_u16(sum1, sum2));
+  }
+  const uint8_t *simd_end = data + (size_t(end - data) / 16) * 16;
+  for (; data < simd_end; data += 16) {
+    const uint8x16_t withhighbit = vcgeq_u8(vld1q_u8(data), vdupq_n_u8(0x80));
+    result += size_t(-int(vaddvq_s8(vreinterpretq_s8_u8(withhighbit))));
+  }
+  for (; data < end; data++) {
+    result += (*data >> 7);
+  }
+  return result;
 }
 #endif // SIMDUTF_FEATURE_UTF8 && SIMDUTF_FEATURE_LATIN1
 
@@ -23925,44 +24560,7 @@ implementation::convert_utf16be_to_utf8_with_replacement(
 #if SIMDUTF_FEATURE_UTF8 && SIMDUTF_FEATURE_UTF32
 simdutf_warn_unused size_t implementation::utf8_length_from_utf32(
     const char32_t *input, size_t length) const noexcept {
-  const uint32x4_t v_7f = vmovq_n_u32((uint32_t)0x7f);
-  const uint32x4_t v_7ff = vmovq_n_u32((uint32_t)0x7ff);
-  const uint32x4_t v_ffff = vmovq_n_u32((uint32_t)0xffff);
-  const uint32x4_t v_1 = vmovq_n_u32((uint32_t)0x1);
-  size_t pos = 0;
-  size_t count = 0;
-  for (; pos + 4 <= length; pos += 4) {
-    uint32x4_t in = vld1q_u32(reinterpret_cast<const uint32_t *>(input + pos));
-    const uint32x4_t ascii_bytes_bytemask = vcleq_u32(in, v_7f);
-    const uint32x4_t one_two_bytes_bytemask = vcleq_u32(in, v_7ff);
-    const uint32x4_t two_bytes_bytemask =
-        veorq_u32(one_two_bytes_bytemask, ascii_bytes_bytemask);
-    const uint32x4_t three_bytes_bytemask =
-        veorq_u32(vcleq_u32(in, v_ffff), one_two_bytes_bytemask);
-
-    const uint16x8_t reduced_ascii_bytes_bytemask =
-        vreinterpretq_u16_u32(vandq_u32(ascii_bytes_bytemask, v_1));
-    const uint16x8_t reduced_two_bytes_bytemask =
-        vreinterpretq_u16_u32(vandq_u32(two_bytes_bytemask, v_1));
-    const uint16x8_t reduced_three_bytes_bytemask =
-        vreinterpretq_u16_u32(vandq_u32(three_bytes_bytemask, v_1));
-
-    const uint16x8_t compressed_bytemask0 =
-        vpaddq_u16(reduced_ascii_bytes_bytemask, reduced_two_bytes_bytemask);
-    const uint16x8_t compressed_bytemask1 =
-        vpaddq_u16(reduced_three_bytes_bytemask, reduced_three_bytes_bytemask);
-
-    size_t ascii_count = count_ones(
-        vgetq_lane_u64(vreinterpretq_u64_u16(compressed_bytemask0), 0));
-    size_t two_bytes_count = count_ones(
-        vgetq_lane_u64(vreinterpretq_u64_u16(compressed_bytemask0), 1));
-    size_t three_bytes_count = count_ones(
-        vgetq_lane_u64(vreinterpretq_u64_u16(compressed_bytemask1), 0));
-
-    count += 16 - 3 * ascii_count - 2 * two_bytes_count - three_bytes_count;
-  }
-  return count +
-         scalar::utf32::utf8_length_from_utf32(input + pos, length - pos);
+  return utf32::utf8_length_from_utf32(input, length);
 }
 #endif // SIMDUTF_FEATURE_UTF8 && SIMDUTF_FEATURE_UTF32
 
@@ -23970,19 +24568,47 @@ simdutf_warn_unused size_t implementation::utf8_length_from_utf32(
 simdutf_warn_unused size_t implementation::utf16_length_from_utf32(
     const char32_t *input, size_t length) const noexcept {
   const uint32x4_t v_ffff = vmovq_n_u32((uint32_t)0xffff);
-  const uint32x4_t v_1 = vmovq_n_u32((uint32_t)0x1);
   size_t pos = 0;
   size_t count = 0;
-  for (; pos + 4 <= length; pos += 4) {
-    uint32x4_t in = vld1q_u32(reinterpret_cast<const uint32_t *>(input + pos));
-    const uint32x4_t surrogate_bytemask = vcgtq_u32(in, v_ffff);
-    const uint16x8_t reduced_bytemask =
-        vreinterpretq_u16_u32(vandq_u32(surrogate_bytemask, v_1));
-    const uint16x8_t compressed_bytemask =
-        vpaddq_u16(reduced_bytemask, reduced_bytemask);
-    size_t surrogate_count = count_ones(
-        vgetq_lane_u64(vreinterpretq_u64_u16(compressed_bytemask), 0));
-    count += 4 + surrogate_count;
+  while (pos + 4 <= length) {
+    // a lane of one accumulator grows by at most 1 per 4 blocks, plus
+    // fewer than 4 tail blocks into acc, capping the chunk so no lane can
+    // wrap uint32_t.
+    const size_t max_blocks = static_cast<size_t>(uint32_t(-1)) / 4;
+    size_t blocks = (length - pos) / 4;
+    if (blocks > max_blocks) {
+      blocks = max_blocks;
+    }
+    const size_t chunk_end = pos + blocks * 4;
+    uint32x4_t acc1 = vmovq_n_u32(0);
+    uint32x4_t acc2 = vmovq_n_u32(0);
+    uint32x4_t acc3 = vmovq_n_u32(0);
+    uint32x4_t acc4 = vmovq_n_u32(0);
+    while (pos + 16 <= chunk_end) {
+      const uint32x4_t in0 =
+          vld1q_u32(reinterpret_cast<const uint32_t *>(input + pos));
+      const uint32x4_t in1 =
+          vld1q_u32(reinterpret_cast<const uint32_t *>(input + pos + 4));
+      const uint32x4_t in2 =
+          vld1q_u32(reinterpret_cast<const uint32_t *>(input + pos + 8));
+      const uint32x4_t in3 =
+          vld1q_u32(reinterpret_cast<const uint32_t *>(input + pos + 12));
+      // subtracting the compare mask adds 1 to each lane whose
+      // corresponding code point exceeds U+FFFF
+      acc1 = vsubq_u32(acc1, vcgtq_u32(in0, v_ffff));
+      acc2 = vsubq_u32(acc2, vcgtq_u32(in1, v_ffff));
+      acc3 = vsubq_u32(acc3, vcgtq_u32(in2, v_ffff));
+      acc4 = vsubq_u32(acc4, vcgtq_u32(in3, v_ffff));
+      pos += 16;
+    }
+    while (pos < chunk_end) {
+      uint32x4_t in =
+          vld1q_u32(reinterpret_cast<const uint32_t *>(input + pos));
+      acc1 = vsubq_u32(acc1, vcgtq_u32(in, v_ffff));
+      pos += 4;
+    }
+    count += (chunk_end - (pos - blocks * 4)) + vaddlvq_u32(acc1) +
+             vaddlvq_u32(acc2) + vaddlvq_u32(acc3) + vaddlvq_u32(acc4);
   }
   return count +
          scalar::utf32::utf16_length_from_utf32(input + pos, length - pos);
@@ -23992,7 +24618,7 @@ simdutf_warn_unused size_t implementation::utf16_length_from_utf32(
 #if SIMDUTF_FEATURE_UTF8 && SIMDUTF_FEATURE_UTF32
 simdutf_warn_unused size_t implementation::utf32_length_from_utf8(
     const char *input, size_t length) const noexcept {
-  return utf8::count_code_points(input, length);
+  return count_utf8(input, length);
 }
 #endif // SIMDUTF_FEATURE_UTF8 && SIMDUTF_FEATURE_UTF32
 
@@ -26186,6 +26812,234 @@ struct avx512_utf8_checker {
     return _mm512_test_epi8_mask(this->error, this->error) != 0;
   }
 }; // struct avx512_utf8_checker
+
+/*
+ * Adapted from ffutf by Peter Fors (MIT licensed):
+ * https://github.com/vtlmks/ffutf
+ */
+namespace utf8_fast_validation {
+
+alignas(64) constexpr uint8_t second_bounds[64] = {
+    0xc0, 0xc0, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+    0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+    0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0xa0,
+    0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+    0x80, 0x20, 0x80, 0x80, 0x90, 0x80, 0x80, 0x80, 0x10, 0xc0, 0xc0,
+    0xc0, 0xc0, 0xc0, 0xc0, 0xc0, 0xc0, 0xc0, 0xc0, 0xc0};
+
+simdutf_really_inline uint64_t check_block(__m512i bytes, uint64_t carry,
+                                           const uint8_t *input, size_t len) {
+  const uint64_t nonascii = _mm512_movepi8_mask(bytes);
+  if (!nonascii) {
+    return carry ? UINT64_MAX : 0;
+  }
+  const uint64_t lead =
+      _mm512_cmpge_epu8_mask(bytes, _mm512_set1_epi8(char(0xc0)));
+  const uint64_t three =
+      _mm512_cmpge_epu8_mask(bytes, _mm512_set1_epi8(char(0xe0)));
+  const uint64_t four =
+      _mm512_cmpge_epu8_mask(bytes, _mm512_set1_epi8(char(0xf0)));
+  if ((nonascii ^ lead) != ((lead << 1) | (three << 2) | (four << 3) | carry)) {
+    return UINT64_MAX;
+  }
+  const __m512i bounds = _mm512_permutexvar_epi8(
+      bytes, _mm512_load_si512((const __m512i *)second_bounds));
+  if (_mm512_mask_cmpneq_epi8_mask(lead, bounds,
+                                   _mm512_set1_epi8(char(0x80)))) {
+    const uint64_t active =
+        len > 64 ? UINT64_MAX : (UINT64_C(1) << (len - 1)) - 1;
+    const __m512i next =
+        _mm512_maskz_loadu_epi8(active, (const __m512i *)(input + 1));
+    const __m512i delta = _mm512_maskz_sub_epi8(lead, next, bounds);
+    if (_mm512_movepi8_mask(delta)) {
+      return UINT64_MAX;
+    }
+  }
+  return (lead >> 63) | (three >> 62) | (four >> 61);
+}
+
+struct block_checker {
+  __m512i error{};
+  __m512i prev_input_block{};
+  __m512i prev_incomplete{};
+
+  simdutf_really_inline void check_next_input(const __m512i input) {
+    if (_mm512_movepi8_mask(input) == 0) {
+      this->error = _mm512_or_si512(this->error, this->prev_incomplete);
+      return;
+    }
+    const __m512i prev1 = prev<1>(input, this->prev_input_block);
+    const __m512i lead = _mm512_subs_epu8(prev1, _mm512_set1_epi8(0x40));
+    const __m512i expected = _mm512_ternarylogic_epi32(
+        lead,
+        _mm512_subs_epu8(prev<2>(input, this->prev_input_block),
+                         _mm512_set1_epi8(0x60)),
+        _mm512_subs_epu8(prev<3>(input, this->prev_input_block),
+                         _mm512_set1_epi8(0x70)),
+        0xfe);
+    const __m512i mismatch = _mm512_ternarylogic_epi32(
+        input, _mm512_add_epi8(input, _mm512_set1_epi8(0x40)), expected, 0x6a);
+    const __m512i delta = _mm512_sub_epi8(
+        input, _mm512_permutexvar_epi8(
+                   prev1, _mm512_load_si512((const __m512i *)second_bounds)));
+    this->error = _mm512_or_si512(
+        this->error, _mm512_ternarylogic_epi32(delta, lead, mismatch, 0xea));
+    this->prev_incomplete = _mm512_subs_epu8(
+        input, _mm512_setr_epi64(-1, -1, -1, -1, -1, -1, -1,
+                                 int64_t(0x406070ffffffffffULL)));
+    this->prev_input_block = input;
+  }
+
+  simdutf_really_inline bool valid() {
+    return _mm512_movepi8_mask(
+               _mm512_or_si512(this->error, this->prev_incomplete)) == 0;
+  }
+};
+
+simdutf_never_inline const uint8_t *find_error_short(const uint8_t *input,
+                                                     size_t len) {
+  block_checker checker;
+  size_t i = 0;
+  for (; i + 64 <= len; i += 64) {
+    checker.check_next_input(_mm512_loadu_si512((const __m512i *)(input + i)));
+  }
+  if (i < len) {
+    checker.check_next_input(_mm512_maskz_loadu_epi8(
+        UINT64_MAX >> (64 - (len - i)), (const __m512i *)(input + i)));
+  }
+  return checker.valid() ? nullptr : input;
+}
+
+simdutf_really_inline const uint8_t *find_error_block(const uint8_t *input,
+                                                      size_t len) {
+  const uint8_t *const start = input;
+  const size_t offset = reinterpret_cast<uintptr_t>(input) & 63;
+  if (len >= 256 && offset &&
+      !_mm512_movepi8_mask(_mm512_loadu_si512((const __m512i *)input))) {
+    input += 64 - offset;
+    len -= 64 - offset;
+  }
+  for (; len >= 256; input += 256, len -= 256) {
+    const __m512i first = _mm512_loadu_si512((const __m512i *)input);
+    const __m512i second = _mm512_loadu_si512((const __m512i *)(input + 64));
+    const __m512i third = _mm512_loadu_si512((const __m512i *)(input + 128));
+    const __m512i fourth = _mm512_loadu_si512((const __m512i *)(input + 192));
+    if (_mm512_movepi8_mask(_mm512_or_si512(
+            _mm512_ternarylogic_epi32(first, second, third, 0xfe), fourth))) {
+      break;
+    }
+  }
+  if (len == 0) {
+    return nullptr;
+  }
+  if (len < 64) {
+    const __m512i bytes = _mm512_maskz_loadu_epi8((UINT64_C(1) << len) - 1,
+                                                  (const __m512i *)input);
+    if (!_mm512_movepi8_mask(bytes)) {
+      return nullptr;
+    }
+    block_checker checker;
+    checker.check_next_input(bytes);
+    return checker.valid() ? nullptr : input;
+  }
+  const __m512i head = _mm512_loadu_si512((const __m512i *)input);
+  if (len < 256 && !_mm512_movepi8_mask(head)) {
+    if (len == 64) {
+      return nullptr;
+    }
+    __m512i tail = _mm512_loadu_si512((const __m512i *)(input + len - 64));
+    if (len > 128) {
+      tail = _mm512_or_si512(tail,
+                             _mm512_loadu_si512((const __m512i *)(input + 64)));
+    }
+    if (len > 192) {
+      tail = _mm512_or_si512(
+          tail, _mm512_loadu_si512((const __m512i *)(input + 128)));
+    }
+    if (!_mm512_movepi8_mask(tail)) {
+      return nullptr;
+    }
+  }
+  if (len <= 128) {
+    block_checker checker;
+    checker.check_next_input(head);
+    if (len > 64) {
+      checker.check_next_input(_mm512_maskz_loadu_epi8(
+          UINT64_MAX >> (128 - len), (const __m512i *)(input + 64)));
+    }
+    return checker.valid() ? nullptr : input;
+  }
+  if (len <= 1024) {
+    return find_error_short(input, len);
+  }
+  uint64_t carry = check_block(head, 0, input, len);
+  if (carry == UINT64_MAX) {
+    return input;
+  }
+  size_t step = 64 - (reinterpret_cast<uintptr_t>(input) & 63);
+  if (input + step < start + 3) {
+    step = 64;
+  }
+  input += step;
+  len -= step;
+  const uint8_t *const end = input + len;
+  for (; end - input >= 64; input += 64) {
+    __m512i current = _mm512_loadu_si512((const __m512i *)input);
+    if (!_mm512_movepi8_mask(current)) {
+      if (input[-1] >= 0xc0 || input[-2] >= 0xe0 || input[-3] >= 0xf0) {
+        return input - 1;
+      }
+      do {
+        input += 64;
+        if (end - input < 64) {
+          goto tail;
+        }
+        current = _mm512_loadu_si512((const __m512i *)input);
+      } while (!_mm512_movepi8_mask(current));
+    }
+    const __m512i previous = _mm512_loadu_si512((const __m512i *)(input - 1));
+    const __m512i lead =
+        _mm512_subs_epu8(previous, _mm512_set1_epi8(char(0x40)));
+    const __m512i expected = _mm512_ternarylogic_epi32(
+        lead,
+        _mm512_subs_epu8(_mm512_loadu_si512((const __m512i *)(input - 2)),
+                         _mm512_set1_epi8(char(0x60))),
+        _mm512_subs_epu8(_mm512_loadu_si512((const __m512i *)(input - 3)),
+                         _mm512_set1_epi8(char(0x70))),
+        0xfe);
+    const __m512i mismatch = _mm512_ternarylogic_epi32(
+        current, _mm512_add_epi8(current, _mm512_set1_epi8(char(0x40))),
+        expected, 0x6a);
+    const __m512i delta = _mm512_sub_epi8(
+        current,
+        _mm512_permutexvar_epi8(
+            previous, _mm512_load_si512((const __m512i *)second_bounds)));
+    if (_mm512_movepi8_mask(
+            _mm512_ternarylogic_epi32(delta, lead, mismatch, 0xea))) {
+      return input - 1;
+    }
+  }
+tail:
+  len = size_t(end - input);
+  const uint8_t one = input[-1];
+  const uint8_t two = input[-2];
+  const uint8_t three = input[-3];
+  if (len && one >= 0xc0 &&
+      uint8_t(input[0] - second_bounds[one & 63]) >= 0x80) {
+    return input - 1;
+  }
+  carry = uint64_t(one >= 0xc0) | (uint64_t(one >= 0xe0) << 1) |
+          (uint64_t(one >= 0xf0) << 2) | uint64_t(two >= 0xe0) |
+          (uint64_t(two >= 0xf0) << 1) | uint64_t(three >= 0xf0);
+  if (len) {
+    const __m512i last = _mm512_maskz_loadu_epi8(UINT64_MAX >> (64 - len),
+                                                 (const __m512i *)input);
+    carry = check_block(last, carry, input, len);
+  }
+  return carry == 0 ? nullptr : input - 1;
+}
+
+} // namespace utf8_fast_validation
 /* end file src/icelake/icelake_utf8_validation.inl.cpp */
 #endif // SIMDUTF_FEATURE_UTF8 || SIMDUTF_FEATURE_DETECT_ENCODING
 
@@ -29903,6 +30757,8 @@ compress_decode_base64(char *dst, const chartype *src, size_t srclen,
       if (!ignore_garbage && error) {
         src -= 64;
         size_t error_offset = _tzcnt_u64(error);
+        dst += scalar::base64::decode_quanta_before_error(
+            dst, buffer, bufferptr, src, src + error_offset, to_base64);
         return {error_code::INVALID_BASE64_CHARACTER,
                 size_t(src - srcinit + error_offset), size_t(dst - dstinit)};
       }
@@ -29964,6 +30820,8 @@ compress_decode_base64(char *dst, const chartype *src, size_t srclen,
                                                           lookup1, input_mask);
     if (!ignore_garbage && error) {
       size_t error_offset = _tzcnt_u64(error);
+      dst += scalar::base64::decode_quanta_before_error(
+          dst, buffer, bufferptr, src, src + error_offset, to_base64);
       return {error_code::INVALID_BASE64_CHARACTER,
               size_t(src - srcinit + error_offset), size_t(dst - dstinit)};
     }
@@ -30020,6 +30878,10 @@ compress_decode_base64(char *dst, const chartype *src, size_t srclen,
     // We never should have that the number of base64 characters + the
     // number of padding characters is more than 4.
     if (!ignore_garbage && (idx + padding_characters > 4)) {
+      if (output_len > 0) {
+        _mm512_mask_storeu_epi8((__m512i *)dst, output_mask, shuffled);
+        dst += output_len;
+      }
       return {INVALID_BASE64_CHARACTER, equallocation, size_t(dst - dstinit),
               true};
     }
@@ -30031,6 +30893,10 @@ compress_decode_base64(char *dst, const chartype *src, size_t srclen,
         last_chunk_options == last_chunk_handling_options::loose &&
         (idx >= 2) && padding_characters > 0 &&
         ((idx + padding_characters) & 3) != 0) {
+      if (output_len > 0) {
+        _mm512_mask_storeu_epi8((__m512i *)dst, output_mask, shuffled);
+        dst += output_len;
+      }
       return {INVALID_BASE64_CHARACTER, equallocation, size_t(dst - dstinit),
               true};
     } else
@@ -30768,138 +31634,26 @@ implementation::detect_encodings(const char *input,
 #if SIMDUTF_FEATURE_UTF8 || SIMDUTF_FEATURE_DETECT_ENCODING
 simdutf_warn_unused bool
 implementation::validate_utf8(const char *buf, size_t len) const noexcept {
-  if (simdutf_unlikely(len == 0)) {
-    return true;
-  }
-  avx512_utf8_checker checker{};
-  const char *ptr = buf;
-  const char *end = ptr + len;
-  // Get the 512-bit reads onto a 64-byte boundary. A load whose address
-  // straddles a cache line costs two accesses, and callers rarely hand us an
-  // aligned buffer.
-  //
-  // We cannot simply mask-load a short head block to reach the boundary: the
-  // checker carries state from one block to the next, and zero padding in the
-  // middle of a character would read as a truncated sequence. Instead we
-  // consume one full (unaligned) block and re-seed the cross-block state from
-  // the three bytes preceding the aligned start. Those three bytes must lie
-  // inside the buffer, hence the requirement that the adjustment be at least
-  // three. Below a couple of kilobytes the fixed cost of the prologue is not
-  // repaid.
-  if (len >= 2048) {
-    const uintptr_t misalignment = reinterpret_cast<uintptr_t>(ptr) % 64;
-    if (misalignment != 0 && misalignment <= 61) {
-      const size_t adjustment = 64 - misalignment;
-      checker.check_next_input(_mm512_loadu_si512((const __m512i *)ptr));
-      ptr += adjustment;
-      // Only the top three lanes are read. Masked-out lanes never fault, so
-      // this is safe even though ptr - 64 may point before buf.
-      const __m512i prev3 = _mm512_maskz_loadu_epi8(
-          UINT64_C(0xE000000000000000), (const __m512i *)(ptr - 64));
-      checker.prev_input_block = prev3;
-      checker.prev_incomplete = is_incomplete(prev3);
-    }
-  }
-  ptrdiff_t left_at_next_check = (end - ptr) - 1024;
-  for (; end - ptr >= 64; ptr += 64) {
-    const __m512i utf8 = _mm512_loadu_si512((const __m512i *)ptr);
-    if (!checker.check_next_input(utf8) &&
-        simdutf_unlikely(end - ptr <= left_at_next_check)) {
-      if (checker.errors()) {
-        return false;
-      }
-      left_at_next_check = (end - ptr) - 1024;
-    }
-  }
-  if (end != ptr) {
-    const __m512i utf8 = _mm512_maskz_loadu_epi8(
-        ~UINT64_C(0) >> (64 - (end - ptr)), (const __m512i *)ptr);
-    checker.check_next_input(utf8);
-  }
-  checker.check_eof();
-  return !checker.errors();
+  return utf8_fast_validation::find_error_block(
+             reinterpret_cast<const uint8_t *>(buf), len) == nullptr;
 }
 #endif // SIMDUTF_FEATURE_UTF8 || SIMDUTF_FEATURE_DETECT_ENCODING
 
 #if SIMDUTF_FEATURE_UTF8
 simdutf_warn_unused result implementation::validate_utf8_with_errors(
     const char *buf, size_t len) const noexcept {
-  if (simdutf_unlikely(len == 0)) {
+  const uint8_t *error_block = utf8_fast_validation::find_error_block(
+      reinterpret_cast<const uint8_t *>(buf), len);
+  if (error_block == nullptr) {
     return result(error_code::SUCCESS, len);
   }
-  avx512_utf8_checker checker{};
-  const char *ptr = buf;
-  const char *end = ptr + len;
-  size_t count{0};
-  // Largest prefix that a clean error check has already cleared. On failure it
-  // is handed to the scalar rewind, which re-validates forward from there to
-  // the end of the buffer, so naming a position earlier than the error only
-  // costs scalar work on the error path.
-  size_t safe{0};
-  // Get the 512-bit reads onto a 64-byte boundary. A load whose address is not
-  // aligned touches two cache lines and costs two accesses, and callers rarely
-  // hand us an aligned buffer.
-  //
-  // The head has to be a full block rather than a masked one: the checker
-  // carries state from one block to the next, and zero padding in the middle
-  // of a character would read as a truncated sequence. The cross-block state
-  // is then re-seeded from the three bytes preceding the aligned start, which
-  // must be inside the buffer, hence the misalignment <= 61 guard.
-  if (len >= 2048) {
-    const uintptr_t misalignment = reinterpret_cast<uintptr_t>(ptr) % 64;
-    if (misalignment != 0 && misalignment <= 61) {
-      const size_t adjustment = 64 - misalignment;
-      checker.check_next_input(_mm512_loadu_si512((const __m512i *)ptr));
-      if (simdutf_unlikely(checker.errors())) {
-        SIMDUTF_VZEROUPPER();
-        return scalar::utf8::rewind_and_validate_with_errors(buf, buf, len);
-      }
-      ptr += adjustment;
-      count = adjustment;
-      // Only the top three lanes are read. Masked-out lanes never fault, so
-      // this is safe even though ptr - 64 may point before buf.
-      const __m512i prev3 = _mm512_maskz_loadu_epi8(
-          UINT64_C(0xE000000000000000), (const __m512i *)(ptr - 64));
-      checker.prev_input_block = prev3;
-      checker.prev_incomplete = is_incomplete(prev3);
-    }
-  }
-  // checker.error is a sticky OR-accumulator, so it does not have to be tested
-  // every 64 bytes. Testing it every eighth block takes a vptestmb, a ktest
-  // and a branch out of the hot loop; an error is then handed to the scalar
-  // rewind at most nine blocks early, which only lengthens the rare error
-  // path.
-  unsigned since = 0;
-  for (; end - ptr >= 64; ptr += 64) {
-    const __m512i utf8 = _mm512_loadu_si512((const __m512i *)ptr);
-    checker.check_next_input(utf8);
-    count += 64;
-    if (++since == 8) {
-      since = 0;
-      if (simdutf_unlikely(checker.errors())) {
-        break;
-      }
-      safe = count >= 64 ? count - 64 : 0;
-    }
-  }
-  if (!checker.errors() && end != ptr) {
-    const __m512i utf8 = _mm512_maskz_loadu_epi8(
-        ~UINT64_C(0) >> (64 - (end - ptr)), (const __m512i *)ptr);
-    checker.check_next_input(utf8);
-  }
-  checker.check_eof();
-  if (checker.errors()) {
-    if (safe != 0) {
-      safe--;
-    } // Sometimes the error is only detected in the next chunk
-    SIMDUTF_VZEROUPPER();
-    result res = scalar::utf8::rewind_and_validate_with_errors(
-        reinterpret_cast<const char *>(buf),
-        reinterpret_cast<const char *>(buf + safe), len - safe);
-    res.count += safe;
-    return res;
-  }
-  return result(error_code::SUCCESS, len);
+  SIMDUTF_VZEROUPPER();
+  const size_t safe =
+      size_t(error_block - reinterpret_cast<const uint8_t *>(buf));
+  result res = scalar::utf8::rewind_and_validate_with_errors(buf, buf + safe,
+                                                             len - safe);
+  res.count += safe;
+  return res;
 }
 
 simdutf_warn_unused utf8_result implementation::validate_utf8_with_counts(
@@ -33294,15 +34048,52 @@ avx2_convert_latin1_to_utf32(const char *buf, size_t len,
 #if SIMDUTF_FEATURE_UTF8 && SIMDUTF_FEATURE_UTF16
 /* begin file src/haswell/avx2_convert_utf8_to_utf16.cpp */
 // depends on "tables/utf8_to_utf16_tables.h"
+// depends on "tables/utf8_to_latin1_tables.h"
+
+template <endianness big_endian>
+simdutf_really_inline size_t convert_1_2_byte_utf8_to_utf16_16(
+    const char *input, uint16_t leading_mask, char16_t *utf16_output) {
+  const __m128i in = _mm_loadu_si128(reinterpret_cast<const __m128i *>(input));
+  const __m128i next =
+      _mm_loadu_si128(reinterpret_cast<const __m128i *>(input + 1));
+  const __m128i combined = _mm_or_si128(
+      _mm_and_si128(_mm_slli_epi16(in, 6), _mm_set1_epi8(char(0xc0))),
+      _mm_and_si128(next, _mm_set1_epi8(0x3f)));
+  const __m128i low =
+      _mm_blendv_epi8(in, combined, _mm_and_si128(in, _mm_add_epi8(in, in)));
+  const __m128i high =
+      _mm_and_si128(_mm_and_si128(_mm_srli_epi16(in, 2), _mm_set1_epi8(0x07)),
+                    _mm_cmplt_epi8(in, _mm_setzero_si128()));
+  const uint8_t lo = uint8_t(leading_mask);
+  const uint8_t hi = uint8_t(leading_mask >> 8);
+  const __m128i shuffle = _mm_set_epi64x(
+      int64_t(tables::utf8_to_latin1::pack_8[hi] + 0x0808080808080808),
+      int64_t(tables::utf8_to_latin1::pack_8[lo]));
+  const __m128i low_packed = _mm_shuffle_epi8(low, shuffle);
+  const __m128i high_packed = _mm_shuffle_epi8(high, shuffle);
+  __m128i first, second;
+  if constexpr (match_system(big_endian)) {
+    first = _mm_unpacklo_epi8(low_packed, high_packed);
+    second = _mm_unpackhi_epi8(low_packed, high_packed);
+  } else {
+    first = _mm_unpacklo_epi8(high_packed, low_packed);
+    second = _mm_unpackhi_epi8(high_packed, low_packed);
+  }
+  const size_t lo_count = count_ones(lo);
+  _mm_storeu_si128(reinterpret_cast<__m128i *>(utf16_output), first);
+  _mm_storeu_si128(reinterpret_cast<__m128i *>(utf16_output + lo_count),
+                   second);
+  return lo_count + count_ones(hi);
+}
 
 // Convert up to 12 bytes from utf8 to utf16 using a mask indicating the
 // end of the code points. Only the least significant 12 bits of the mask
 // are accessed.
 // It returns how many bytes were consumed (up to 12).
 template <endianness big_endian>
-size_t convert_masked_utf8_to_utf16(const char *input,
-                                    uint64_t utf8_end_of_code_point_mask,
-                                    char16_t *&utf16_output) {
+simdutf_really_inline size_t convert_masked_utf8_to_utf16(
+    const char *input, uint64_t utf8_end_of_code_point_mask,
+    char16_t *&utf16_output) {
   // we use an approach where we try to process up to 12 input bytes.
   // Why 12 input bytes and not 16? Because we are concerned with the size of
   // the lookup tables. Also 12 is nicely divisible by two and three.
@@ -33943,8 +34734,18 @@ avx2_convert_utf16_to_utf8(const char16_t *buf, size_t len, char *utf8_output) {
       // 5. compress 32-bit code units into 1, 2 or 3 bytes -- 2 x shuffle
       const uint32_t mask = (one_byte_bitmask & 0x55555555) |
                             (one_or_two_bytes_bitmask & 0xaaaaaaaa);
-      // Due to the wider registers, the following path is less likely to be
-      // useful.
+      // I (Daniel Lemire) disabled the following fast path when I first wrote
+      // the AVX2 kernel in 2021: with 16 code units per register, a block is
+      // less likely to consist entirely of three-byte characters. The SSE
+      // kernel, with 8 code units per register, still has the path.
+      //
+      // I measured it again in December 2026 on Intel processors (Skylake, Ice
+      // Lake, Emerald Rapids). It is beneficial on pure Chinese text. However,
+      // it adds a data-dependent branch. On random CJK with 2% ASCII
+      // characters, it is up to 21% slower, and with about 4% ASCII, it is 26%
+      // to 43% slower, due to mispredicted branches. So it is a trade-off
+      // between pure CJK and mixed content. When in doubt, it is often better
+      // to use fewer branches.
       /*if(mask == 0) {
         // We only have three-byte code units. Use fast path.
         const __m256i shuffle =
@@ -34222,8 +35023,8 @@ avx2_convert_utf16_to_utf8_with_errors(const char16_t *buf, size_t len,
       // 5. compress 32-bit code units into 1, 2 or 3 bytes -- 2 x shuffle
       const uint32_t mask = (one_byte_bitmask & 0x55555555) |
                             (one_or_two_bytes_bitmask & 0xaaaaaaaa);
-      // Due to the wider registers, the following path is less likely to be
-      // useful.
+      // The following fast path is disabled on purpose: see the comment in
+      // avx2_convert_utf16_to_utf8.
       /*if(mask == 0) {
         // We only have three-byte code units. Use fast path.
         const __m256i shuffle =
@@ -36618,30 +37419,39 @@ struct utf8_checker {
     this->error |= this->prev_incomplete;
   }
 
+  simdutf_really_inline void check_ascii_input() {
+    this->error |= this->prev_incomplete;
+  }
+
+  simdutf_really_inline void
+  check_non_ascii_input(const simd8x64<uint8_t> &input) {
+    // you might think that a for-loop would work, but under Visual Studio, it
+    // is not good enough.
+    static_assert((simd8x64<uint8_t>::NUM_CHUNKS == 2) ||
+                      (simd8x64<uint8_t>::NUM_CHUNKS == 4),
+                  "We support either two or four chunks per 64-byte block.");
+    if constexpr (simd8x64<uint8_t>::NUM_CHUNKS == 2) {
+      this->check_utf8_bytes(input.chunks[0], this->prev_input_block);
+      this->check_utf8_bytes(input.chunks[1], input.chunks[0]);
+    } else if constexpr (simd8x64<uint8_t>::NUM_CHUNKS == 4) {
+      this->check_utf8_bytes(input.chunks[0], this->prev_input_block);
+      this->check_utf8_bytes(input.chunks[1], input.chunks[0]);
+      this->check_utf8_bytes(input.chunks[2], input.chunks[1]);
+      this->check_utf8_bytes(input.chunks[3], input.chunks[2]);
+    }
+    this->prev_incomplete =
+        is_incomplete(input.chunks[simd8x64<uint8_t>::NUM_CHUNKS - 1]);
+    this->prev_input_block = input.chunks[simd8x64<uint8_t>::NUM_CHUNKS - 1];
+  }
+
   // Returns true if the whole 64-byte block was ASCII (like the icelake
   // checker). Callers that only validate can ignore the return value.
   simdutf_really_inline bool check_next_input(const simd8x64<uint8_t> &input) {
     if (simdutf_likely(is_ascii(input))) {
-      this->error |= this->prev_incomplete;
+      this->check_ascii_input();
       return true;
     } else {
-      // you might think that a for-loop would work, but under Visual Studio, it
-      // is not good enough.
-      static_assert((simd8x64<uint8_t>::NUM_CHUNKS == 2) ||
-                        (simd8x64<uint8_t>::NUM_CHUNKS == 4),
-                    "We support either two or four chunks per 64-byte block.");
-      if constexpr (simd8x64<uint8_t>::NUM_CHUNKS == 2) {
-        this->check_utf8_bytes(input.chunks[0], this->prev_input_block);
-        this->check_utf8_bytes(input.chunks[1], input.chunks[0]);
-      } else if constexpr (simd8x64<uint8_t>::NUM_CHUNKS == 4) {
-        this->check_utf8_bytes(input.chunks[0], this->prev_input_block);
-        this->check_utf8_bytes(input.chunks[1], input.chunks[0]);
-        this->check_utf8_bytes(input.chunks[2], input.chunks[1]);
-        this->check_utf8_bytes(input.chunks[3], input.chunks[2]);
-      }
-      this->prev_incomplete =
-          is_incomplete(input.chunks[simd8x64<uint8_t>::NUM_CHUNKS - 1]);
-      this->prev_input_block = input.chunks[simd8x64<uint8_t>::NUM_CHUNKS - 1];
+      this->check_non_ascii_input(input);
       return false;
     }
   }
@@ -36788,9 +37598,29 @@ bool generic_validate_utf8(const uint8_t *input, size_t length) {
   buf_block_reader<64> reader(input, length);
   size_t next_check = 1024;
   while (reader.has_full_block()) {
-    simd::simd8x64<uint8_t> in(reader.full_block());
-    if (!c.check_next_input(in) &&
-        simdutf_unlikely(reader.block_index() >= next_check)) {
+    if (is_ascii(simd::simd8x64<uint8_t>(reader.full_block()))) {
+      c.check_ascii_input();
+      reader.advance();
+      while (reader.has_full_block()) {
+        if (!is_ascii(simd::simd8x64<uint8_t>(reader.full_block()))) {
+          goto non_ascii;
+        }
+        reader.advance();
+        while (reader.block_index() + 128 < length) {
+          simd::simd8x64<uint8_t> pair(reader.full_block());
+          pair |= simd::simd8x64<uint8_t>(reader.full_block() + 64);
+          if (!is_ascii(pair)) {
+            break;
+          }
+          reader.advance();
+          reader.advance();
+        }
+      }
+      break;
+    }
+  non_ascii:
+    c.check_non_ascii_input(simd::simd8x64<uint8_t>(reader.full_block()));
+    if (simdutf_unlikely(reader.block_index() >= next_check)) {
       if (c.errors()) {
         return false;
       }
@@ -37023,6 +37853,38 @@ namespace {
 namespace utf8_to_utf16 {
 using namespace simd;
 
+// In valid UTF-8, a 3-byte or 4-byte character has two adjacent continuation
+// bytes unless it starts at byte 62 (a lead at byte 63 is left for the next
+// block). Invalid input is caught by the validation as usual.
+simdutf_really_inline bool
+is_1_2_byte_utf8_block(const char *in, uint64_t utf8_continuation_mask) {
+  return (utf8_continuation_mask & (utf8_continuation_mask >> 1)) == 0 &&
+         uint8_t(in[62]) < 0xe0;
+}
+
+// Converts a block with only 1-byte and 2-byte characters, 16 bytes at a
+// time. Each chunk can write up to 8 code units past its output. A lead byte
+// at position 63 is left for the next block, so blocks still start on a code
+// point.
+template <endianness endian>
+simdutf_really_inline size_t convert_1_2_byte_utf8_block_to_utf16(
+    const char *in, uint64_t utf8_leading_mask, char16_t *&utf16_output) {
+  size_t consumed = 64;
+  if (uint8_t(in[63]) >= 0xc0) {
+    utf8_leading_mask &= ~(uint64_t(1) << 63);
+    consumed = 63;
+  }
+  utf16_output += convert_1_2_byte_utf8_to_utf16_16<endian>(
+      in, uint16_t(utf8_leading_mask), utf16_output);
+  utf16_output += convert_1_2_byte_utf8_to_utf16_16<endian>(
+      in + 16, uint16_t(utf8_leading_mask >> 16), utf16_output);
+  utf16_output += convert_1_2_byte_utf8_to_utf16_16<endian>(
+      in + 32, uint16_t(utf8_leading_mask >> 32), utf16_output);
+  utf16_output += convert_1_2_byte_utf8_to_utf16_16<endian>(
+      in + 48, uint16_t(utf8_leading_mask >> 48), utf16_output);
+  return consumed;
+}
+
 simdutf_really_inline simd8<uint8_t>
 check_special_cases(const simd8<uint8_t> input, const simd8<uint8_t> prev1) {
   // Bit 0 = Too Short (lead byte/ASCII followed by lead byte/ASCII)
@@ -37232,6 +38094,11 @@ struct validating_transcoder {
           return 0; // error
         }
         uint64_t utf8_leading_mask = ~utf8_continuation_mask;
+        if (is_1_2_byte_utf8_block(in + pos, utf8_continuation_mask)) {
+          pos += convert_1_2_byte_utf8_block_to_utf16<endian>(
+              in + pos, utf8_leading_mask, utf16_output);
+          continue;
+        }
         uint64_t utf8_end_of_code_point_mask = utf8_leading_mask >> 1;
         // We process in blocks of up to 12 bytes except possibly
         // for fast paths which may process up to 16 bytes. For the
@@ -37337,6 +38204,11 @@ struct validating_transcoder {
           return res;
         }
         uint64_t utf8_leading_mask = ~utf8_continuation_mask;
+        if (is_1_2_byte_utf8_block(in + pos, utf8_continuation_mask)) {
+          pos += convert_1_2_byte_utf8_block_to_utf16<endian>(
+              in + pos, utf8_leading_mask, utf16_output);
+          continue;
+        }
         uint64_t utf8_end_of_code_point_mask = utf8_leading_mask >> 1;
         // We process in blocks of up to 12 bytes except possibly
         // for fast paths which may process up to 16 bytes. For the
@@ -37411,6 +38283,9 @@ simdutf_warn_unused size_t convert_valid(const char *input, size_t size,
   // generic directory.
   size_t pos = 0;
   char16_t *start{utf16_output};
+  // After a 1-byte/2-byte block, convert_1_2_byte_utf8_block_to_utf16 writes
+  // at most 5 code units past its output (the last 8 bytes hold at least 3
+  // leading bytes), and 16 valid bytes always give at least 6 code units.
   const size_t safety_margin = 16; // to avoid overruns!
   while (pos + 64 + safety_margin <= size) {
     // this loop could be unrolled further. For example, we could process the
@@ -37428,6 +38303,11 @@ simdutf_warn_unused size_t convert_valid(const char *input, size_t size,
       // -65 is 0b10111111 in two-complement's, so largest possible continuation
       // byte
       uint64_t utf8_leading_mask = ~utf8_continuation_mask;
+      if (is_1_2_byte_utf8_block(input + pos, utf8_continuation_mask)) {
+        pos += convert_1_2_byte_utf8_block_to_utf16<endian>(
+            input + pos, utf8_leading_mask, utf16_output);
+        continue;
+      }
       // The *start* of code points is not so useful, rather, we want the *end*
       // of code points.
       uint64_t utf8_end_of_code_point_mask = utf8_leading_mask >> 1;
@@ -38202,6 +39082,13 @@ count_code_points_bytemask(const char *in, size_t size) {
     }
   }
 
+  for (; pos + N <= size; pos += N) {
+    const auto input =
+        simd8<int8_t>::load(reinterpret_cast<const int8_t *>(in + pos));
+    local -= vector_u8(input > int8_t(-65));
+    iterations += 1;
+  }
+
   if (iterations > 0) {
     count += local.sum_bytes();
   }
@@ -38650,10 +39537,9 @@ const result validate_utf16_with_errors(const char16_t *input, size_t size) {
 }
 
 template <endianness big_endian>
-const result validate_utf16_as_ascii_with_errors(const char16_t *input,
-                                                 size_t size) {
+bool validate_utf16_as_ascii(const char16_t *input, size_t size) {
   if (simdutf_unlikely(size == 0)) {
-    return result(error_code::SUCCESS, 0);
+    return true;
   }
   size_t pos = 0;
   for (; pos < size / 32 * 32; pos += 32) {
@@ -38664,22 +39550,12 @@ const result validate_utf16_as_ascii_with_errors(const char16_t *input,
     }
     uint64_t matches = input_vec.lteq(uint16_t(0x7f));
     if (~matches) {
-      // Found a match, return the first one
-      int index = trailing_zeroes(~matches) / 2;
-      return result(error_code::TOO_LARGE, pos + index);
+      return false;
     }
   }
 
   // Scalar tail
-  while (pos < size) {
-
-    char16_t v = scalar::utf16::swap_if_needed<big_endian>(input[pos]);
-    if (v > 0x7F) {
-      return result(error_code::TOO_LARGE, pos);
-    }
-    pos++;
-  }
-  return result(error_code::SUCCESS, size);
+  return scalar::utf16::validate_as_ascii<big_endian>(input + pos, size - pos);
 }
 
 } // namespace utf16
@@ -38687,6 +39563,89 @@ const result validate_utf16_as_ascii_with_errors(const char16_t *input,
 } // namespace haswell
 } // namespace simdutf
 /* end file src/generic/validate_utf16.h */
+/* begin file src/generic/utf16/validate_utf16_blocks.h */
+namespace simdutf {
+namespace haswell {
+namespace {
+namespace utf16 {
+
+// Blocks screened for surrogates first, after
+// https://github.com/anonrig/rogue-unit
+template <endianness big_endian>
+simdutf_really_inline simd16<bool>
+utf16_block_mismatches(const char16_t *input, const simd16<uint16_t> fc,
+                       const simd16<uint16_t> lead,
+                       const simd16<uint16_t> trail) {
+  constexpr size_t N = simd16<uint16_t>::ELEMENTS;
+  simd16<bool> err = simd16<bool>(false);
+  for (size_t j = 0; j < 4; j++) {
+    const simd16<uint16_t> prev(input + j * N - 1);
+    const simd16<uint16_t> cur(input + j * N);
+    err = err | (((prev & fc) == lead) ^ ((cur & fc) == trail));
+  }
+  return err;
+}
+
+constexpr size_t utf16_blocks_min_size = 8 * simd16<uint16_t>::ELEMENTS + 1;
+
+template <endianness big_endian>
+simdutf_never_inline size_t validate_utf16_blocks(const char16_t *input,
+                                                  size_t size) {
+  constexpr size_t N = simd16<uint16_t>::ELEMENTS;
+  constexpr size_t block = 4 * N;
+  static_assert(block >= 32, "the head block must reach a 64-byte boundary");
+  const simd16<uint16_t> f8(
+      uint16_t(scalar::utf16::swap_if_needed<big_endian>(char16_t(0xf800))));
+  const simd16<uint16_t> fc(
+      uint16_t(scalar::utf16::swap_if_needed<big_endian>(char16_t(0xfc00))));
+  const simd16<uint16_t> lead(
+      uint16_t(scalar::utf16::swap_if_needed<big_endian>(char16_t(0xd800))));
+  const simd16<uint16_t> trail(
+      uint16_t(scalar::utf16::swap_if_needed<big_endian>(char16_t(0xdc00))));
+  if (scalar::utf16::is_low_surrogate<big_endian>(input[0]) ||
+      utf16_block_mismatches<big_endian>(input + 1, fc, lead, trail)
+              .to_bitmask() != 0) {
+    return 0;
+  }
+  size_t i = 1;
+  const size_t misalignment = reinterpret_cast<uintptr_t>(input + 1) % 64;
+  if (misalignment % sizeof(char16_t) == 0) {
+    i += (64 - misalignment) % 64 / sizeof(char16_t);
+  }
+  constexpr int stay_blocks = 2;
+  int stay = 0;
+  while (i + block < size) {
+    const char16_t *p = input + i;
+    if (stay == 0) {
+      simd16<bool> surrogates = simd16<bool>(false);
+      for (size_t j = 0; j < 4; j++) {
+        surrogates = surrogates | ((simd16<uint16_t>(p + j * N) & f8) == lead);
+      }
+      if (surrogates.to_bitmask() == 0) {
+        i += block;
+        continue;
+      }
+      stay = stay_blocks;
+    } else {
+      stay--;
+    }
+    if (utf16_block_mismatches<big_endian>(p, fc, lead, trail).to_bitmask() !=
+            0 ||
+        (stay == 0 &&
+         scalar::utf16::is_high_surrogate<big_endian>(p[block - 1]) !=
+             scalar::utf16::is_low_surrogate<big_endian>(p[block]))) {
+      break;
+    }
+    i += block;
+  }
+  return scalar::utf16::is_high_surrogate<big_endian>(input[i - 1]) ? i - 1 : i;
+}
+
+} // namespace utf16
+} // unnamed namespace
+} // namespace haswell
+} // namespace simdutf
+/* end file src/generic/utf16/validate_utf16_blocks.h */
 #endif // SIMDUTF_FEATURE_UTF16 || SIMDUTF_FEATURE_DETECT_ENCODING
 
 #if SIMDUTF_FEATURE_UTF8 && SIMDUTF_FEATURE_LATIN1
@@ -39111,6 +40070,29 @@ simdutf_really_inline bool validate(const char32_t *input, size_t size) {
 
   constexpr size_t N = vector_u32::ELEMENTS;
 
+  auto has_error = [&]() {
+    const auto too_large = currentmax > standardmax;
+    const auto surrogate = currentoffsetmax > standardoffsetmax;
+    return (too_large | surrogate).any();
+  };
+
+  while (end - input >= 256) {
+    for (size_t i = 0; i < 256; i += N) {
+      auto in = vector_u32(input + i);
+      if constexpr (!match_system(endianness::BIG)) {
+        in.swap_bytes();
+      }
+      currentmax = max(currentmax, in);
+      currentoffsetmax = max(currentoffsetmax, in + offset);
+    }
+    input += 256;
+    if (has_error()) {
+      return false;
+    }
+    currentmax = vector_u32::zero();
+    currentoffsetmax = vector_u32::zero();
+  }
+
   while (input + N < end) {
     auto in = vector_u32(input);
     if constexpr (!match_system(endianness::BIG)) {
@@ -39122,13 +40104,7 @@ simdutf_really_inline bool validate(const char32_t *input, size_t size) {
     input += N;
   }
 
-  const auto too_large = currentmax > standardmax;
-  if (too_large.any()) {
-    return false;
-  }
-
-  const auto surrogate = currentoffsetmax > standardoffsetmax;
-  if (surrogate.any()) {
+  if (has_error()) {
     return false;
   }
 
@@ -39144,18 +40120,61 @@ simdutf_really_inline result validate_with_errors(const char32_t *input,
     return result(error_code::SUCCESS, 0);
   }
 
+  using vector_u32 = simd32<uint32_t>;
+  constexpr size_t N = vector_u32::ELEMENTS;
+
+  if (size <= N) {
+    return scalar::utf32::validate_with_errors(input, size);
+  }
+
   const char32_t *start = input;
   const char32_t *end = input + size;
-
-  using vector_u32 = simd32<uint32_t>;
 
   const auto standardmax = vector_u32::splat(0x10ffff + 1);
   const auto surrogate_mask = vector_u32::splat(0xfffff800);
   const auto surrogate_byte = vector_u32::splat(0x0000d800);
 
-  constexpr size_t N = vector_u32::ELEMENTS;
+  const auto offset = vector_u32::splat(0xffff2000);
+  const auto standardoffsetmax = vector_u32::splat(0xfffff7ff);
+  const auto standardmax_inclusive = vector_u32::splat(0x10ffff);
 
-  while (input + N < end) {
+  // An error in the first vector must not load the next three.
+  {
+    auto in = vector_u32(input);
+    if constexpr (!match_system(endianness::BIG)) {
+      in.swap_bytes();
+    }
+
+    const auto too_large = in >= standardmax;
+    const auto surrogate = (in & surrogate_mask) == surrogate_byte;
+    if (simdutf_unlikely((too_large | surrogate).any())) {
+      return scalar::utf32::validate_with_errors(input, end - input);
+    }
+    input += N;
+  }
+
+  // Compare the count first. Forming input + 4 * N on a shorter buffer
+  // steps past the one-past-the-end pointer.
+  while (static_cast<size_t>(end - input) > 4 * N) {
+    const auto in0 = vector_u32(input);
+    const auto in1 = vector_u32(input + N);
+    const auto in2 = vector_u32(input + 2 * N);
+    const auto in3 = vector_u32(input + 3 * N);
+
+    const auto currentmax = max(max(in0, in1), max(in2, in3));
+    const auto currentoffsetmax =
+        max(max(in0 + offset, in1 + offset), max(in2 + offset, in3 + offset));
+
+    const auto bad = (currentmax > standardmax_inclusive) |
+                     (currentoffsetmax > standardoffsetmax);
+    if (simdutf_unlikely(bad.any())) {
+      break;
+    }
+
+    input += 4 * N;
+  }
+
+  while (static_cast<size_t>(end - input) > N) {
     auto in = vector_u32(input);
     if constexpr (!match_system(endianness::BIG)) {
       in.swap_bytes();
@@ -39301,6 +40320,8 @@ compress_decode_base64(char *dst, const chartype *src, size_t srclen,
           b.to_base64_mask<base64_url, ignore_garbage, default_or_url>(&error);
       if (!ignore_garbage && error) {
         const size_t error_offset = trailing_zeroes(error);
+        dst += scalar::base64::decode_quanta_before_error(
+            dst, buffer, bufferptr, src, src + error_offset, to_base64);
         return {error_code::INVALID_BASE64_CHARACTER,
                 size_t(src - srcinit + error_offset), size_t(dst - dstinit)};
       }
@@ -39373,6 +40394,8 @@ compress_decode_base64(char *dst, const chartype *src, size_t srclen,
       *bufferptr = char(val);
       if (!ignore_garbage &&
           (!scalar::base64::is_eight_byte(*src) || val > 64)) {
+        dst += scalar::base64::decode_quanta_before_error(
+            dst, buffer, bufferptr, src, src, to_base64);
         return {error_code::INVALID_BASE64_CHARACTER, size_t(src - srcinit),
                 size_t(dst - dstinit)};
       }
@@ -39489,37 +40512,36 @@ namespace haswell {
 namespace {
 namespace util {
 
-simdutf_really_inline const char *find(const char *start, const char *end,
-                                       char character) noexcept {
-  // Handle empty or invalid range
-  if (start >= end)
-    return end;
-  // Align the start pointer to 64 bytes
-  uintptr_t misalignment = reinterpret_cast<uintptr_t>(start) % 64;
-  if (misalignment != 0) {
-    size_t adjustment = 64 - misalignment;
-    if (size_t(end - start) < adjustment) {
-      adjustment = end - start;
-    }
-    for (size_t i = 0; i < adjustment; i++) {
-      if (start[i] == character) {
-        return start + i;
-      }
-    }
-    start += adjustment;
+// Fewer characters than a vector holds, but at least one: 8 bytes at a time,
+// then one by one.
+template <typename char_type>
+simdutf_really_inline const char_type *
+find_short(const char_type *start, const char_type *end,
+           char_type character) noexcept {
+  if (*start == character) {
+    return start;
   }
-
-  // Main loop for 64-byte aligned data
-  for (; size_t(end - start) >= 64; start += 64) {
-    simd8x64<uint8_t> input(reinterpret_cast<const uint8_t *>(start));
-    uint64_t matches = input.eq(uint8_t(character));
-    if (matches != 0) {
-      // Found a match, return the first one
-      int index = trailing_zeroes(matches);
-      return start + index;
+  constexpr size_t step = sizeof(uint64_t) / sizeof(char_type);
+  constexpr uint64_t ones =
+      sizeof(char_type) == 1 ? 0x0101010101010101 : 0x0001000100010001;
+  constexpr uint64_t highs = ones << (8 * sizeof(char_type) - 1);
+  const uint64_t needle = ones * (sizeof(char_type) == 1 ? uint8_t(character)
+                                                         : uint16_t(character));
+  for (; size_t(end - start) >= step; start += step) {
+    uint64_t word;
+    std::memcpy(&word, start, sizeof(word));
+    word ^= needle;
+    // Non-zero if and only if a character of word is zero. The lowest bit set
+    // is then in the first such character, in little-endian order.
+    const uint64_t zeros = (word - ones) & ~word & highs;
+    if (zeros != 0) {
+#if SIMDUTF_IS_BIG_ENDIAN
+      break; // the loop below locates it
+#else
+      return start + size_t(trailing_zeroes(zeros)) / (8 * sizeof(char_type));
+#endif
     }
   }
-  // Handle remaining bytes with scalar loop
   for (; start < end; ++start) {
     if (*start == character) {
       return start;
@@ -39528,43 +40550,124 @@ simdutf_really_inline const char *find(const char *start, const char *end,
   return end;
 }
 
-simdutf_really_inline const char16_t *
-find(const char16_t *start, const char16_t *end, char16_t character) noexcept {
+template <typename unsigned_type, typename vector, typename char_type>
+simdutf_really_inline auto
+find_matches(const char_type *ptr,
+             const vector needle) noexcept -> decltype(needle == needle) {
+  return vector::load(reinterpret_cast<const unsigned_type *>(ptr)) == needle;
+}
+
+// vector is simd8<uint8_t> for char and simd16<uint16_t> for char16_t.
+template <typename vector, typename unsigned_type, typename char_type>
+simdutf_really_inline const char_type *find_impl(const char_type *start,
+                                                 const char_type *end,
+                                                 char_type character) noexcept {
   // Handle empty or invalid range
-  if (start >= end)
+  if (start >= end) {
     return end;
-  // Align the start pointer to 64 bytes if misalignment is even
-  uintptr_t misalignment = reinterpret_cast<uintptr_t>(start) % 64;
-  if (misalignment != 0 && misalignment % 2 == 0) {
-    size_t adjustment = (64 - misalignment) / sizeof(char16_t);
-    if (size_t(end - start) < adjustment) {
-      adjustment = end - start;
+  }
+  constexpr size_t step = sizeof(vector) / sizeof(char_type);
+  // to_bitmask() has one bit per byte
+  constexpr int bits = int(sizeof(char_type));
+  if (size_t(end - start) < step) {
+    return find_short(start, end, character);
+  }
+  const vector needle = vector::splat(unsigned_type(character));
+
+  // Unless start is aligned: one unaligned vector, then continue from the next
+  // vector boundary. The two may overlap. (A char16_t pointer at an odd address
+  // stays unaligned.)
+  uint64_t mask;
+  const size_t misalignment =
+      reinterpret_cast<uintptr_t>(start) % sizeof(vector);
+  if (misalignment != 0) {
+    mask = find_matches<unsigned_type>(start, needle).to_bitmask();
+    if (mask != 0) {
+      return start + trailing_zeroes(mask) / bits;
     }
-    for (size_t i = 0; i < adjustment; i++) {
-      if (start[i] == character) {
-        return start + i;
-      }
-    }
-    start += adjustment;
+    start += step - misalignment / sizeof(char_type);
   }
 
-  // Main loop for 64-byte aligned data
-  for (; size_t(end - start) >= 32; start += 32) {
-    simd16x32<uint16_t> input(reinterpret_cast<const uint16_t *>(start));
-    uint64_t matches = input.eq(uint16_t(character));
-    if (matches != 0) {
-      // Found a match, return the first one
-      int index = trailing_zeroes(matches) / 2;
-      return start + index;
+  // One test for four vectors. A match is located from the masks, with no
+  // second branch: a delimiter that moves between halves is unpredictable.
+  // Each to_bitmask() is one bit per byte. 16-byte masks all fit in one
+  // word; 32-byte masks fit as a pair.
+  static_assert(sizeof(vector) == 16 || sizeof(vector) == 32,
+                "find packs at most two vector masks into a 64-bit word");
+  // With 32-byte vectors the loop below covers 128 bytes. A packed test of
+  // the first 64 bytes returns a match there after two vectors. Both halves
+  // share that one test. With 16-byte vectors the loop already covers 64
+  // bytes, so the test is compiled out.
+  if constexpr (sizeof(vector) == 32) {
+    if (size_t(end - start) >= 4 * step) {
+      const auto m0 = find_matches<unsigned_type>(start, needle);
+      const auto m1 = find_matches<unsigned_type>(start + step, needle);
+      mask = uint64_t(m0.to_bitmask()) |
+             (uint64_t(m1.to_bitmask()) << sizeof(vector));
+      if (mask != 0) {
+        return start + trailing_zeroes(mask) / bits;
+      }
+      start += 2 * step;
     }
   }
-  // Handle remaining elements with scalar loop
-  for (; start < end; ++start) {
-    if (*start == character) {
-      return start;
+  for (; size_t(end - start) >= 4 * step; start += 4 * step) {
+    const auto m0 = find_matches<unsigned_type>(start, needle);
+    const auto m1 = find_matches<unsigned_type>(start + step, needle);
+    const auto m2 = find_matches<unsigned_type>(start + 2 * step, needle);
+    const auto m3 = find_matches<unsigned_type>(start + 3 * step, needle);
+    if (((m0 | m1) | (m2 | m3)).to_bitmask() != 0) {
+      if constexpr (sizeof(vector) == 16) {
+        mask = uint64_t(m0.to_bitmask()) | (uint64_t(m1.to_bitmask()) << 16) |
+               (uint64_t(m2.to_bitmask()) << 32) |
+               (uint64_t(m3.to_bitmask()) << 48);
+      } else {
+        const uint64_t low = uint64_t(m0.to_bitmask()) |
+                             (uint64_t(m1.to_bitmask()) << sizeof(vector));
+        const uint64_t high = uint64_t(m2.to_bitmask()) |
+                              (uint64_t(m3.to_bitmask()) << sizeof(vector));
+        const uint64_t pick_high = uint64_t(0) - uint64_t(low == 0);
+        mask = low | (high & pick_high);
+        start += (2 * step) & size_t(pick_high);
+      }
+      return start + trailing_zeroes(mask) / bits;
+    }
+  }
+  // Two vectors, one test. Separate tests mispredict on a 64-byte record
+  // whose single match moves between the two 32-byte halves.
+  for (; size_t(end - start) >= 2 * step; start += 2 * step) {
+    const auto m0 = find_matches<unsigned_type>(start, needle);
+    const auto m1 = find_matches<unsigned_type>(start + step, needle);
+    mask = uint64_t(m0.to_bitmask()) |
+           (uint64_t(m1.to_bitmask()) << sizeof(vector));
+    if (mask != 0) {
+      return start + trailing_zeroes(mask) / bits;
+    }
+  }
+  for (; size_t(end - start) >= step; start += step) {
+    mask = find_matches<unsigned_type>(start, needle).to_bitmask();
+    if (mask != 0) {
+      return start + trailing_zeroes(mask) / bits;
+    }
+  }
+  // The last vector ends at end, and overlaps what we have already searched.
+  if (start < end) {
+    start = end - step;
+    mask = find_matches<unsigned_type>(start, needle).to_bitmask();
+    if (mask != 0) {
+      return start + trailing_zeroes(mask) / bits;
     }
   }
   return end;
+}
+
+simdutf_really_inline const char *find(const char *start, const char *end,
+                                       char character) noexcept {
+  return find_impl<simd8<uint8_t>, uint8_t>(start, end, character);
+}
+
+simdutf_really_inline const char16_t *
+find(const char16_t *start, const char16_t *end, char16_t character) noexcept {
+  return find_impl<simd16<uint16_t>, uint16_t>(start, end, character);
 }
 
 } // namespace util
@@ -40078,9 +41181,7 @@ simdutf_warn_unused result implementation::validate_ascii_with_errors(
 #if SIMDUTF_FEATURE_UTF16 && SIMDUTF_FEATURE_ASCII
 simdutf_really_inline bool
 validate_utf16le_as_ascii_unsplit(const char16_t *buf, size_t len) noexcept {
-  return haswell::utf16::validate_utf16_as_ascii_with_errors<
-             endianness::LITTLE>(buf, len)
-             .error == SUCCESS;
+  return haswell::utf16::validate_utf16_as_ascii<endianness::LITTLE>(buf, len);
 }
 
 simdutf_warn_unused bool
@@ -40092,9 +41193,7 @@ implementation::validate_utf16le_as_ascii(const char16_t *buf,
 
 simdutf_really_inline bool
 validate_utf16be_as_ascii_unsplit(const char16_t *buf, size_t len) noexcept {
-  return haswell::utf16::validate_utf16_as_ascii_with_errors<endianness::BIG>(
-             buf, len)
-             .error == SUCCESS;
+  return haswell::utf16::validate_utf16_as_ascii<endianness::BIG>(buf, len);
 }
 
 simdutf_warn_unused bool
@@ -40113,6 +41212,12 @@ simdutf_really_inline bool validate_utf16le_unsplit(const char16_t *buf,
     // handling nullptr
     return true;
   }
+  const size_t done =
+      len >= haswell::utf16::utf16_blocks_min_size
+          ? haswell::utf16::validate_utf16_blocks<endianness::LITTLE>(buf, len)
+          : 0;
+  buf += done;
+  len -= done;
   const auto res =
       haswell::utf16::validate_utf16_with_errors<endianness::LITTLE>(buf, len);
   if (res.is_err()) {
@@ -40143,6 +41248,12 @@ simdutf_really_inline bool validate_utf16be_unsplit(const char16_t *buf,
     // handling nullptr
     return true;
   }
+  const size_t done =
+      len >= haswell::utf16::utf16_blocks_min_size
+          ? haswell::utf16::validate_utf16_blocks<endianness::BIG>(buf, len)
+          : 0;
+  buf += done;
+  len -= done;
   const auto res =
       haswell::utf16::validate_utf16_with_errors<endianness::BIG>(buf, len);
   if (res.is_err()) {
@@ -40164,8 +41275,8 @@ implementation::validate_utf16be(const char16_t *buf,
       buf, len, aligned_split::utf16_head<endianness::BIG>(buf, len));
 }
 
-simdutf_really_inline result
-validate_utf16le_with_errors_unsplit(const char16_t *buf, size_t len) noexcept {
+simdutf_really_inline result validate_utf16le_with_errors_unsplit_tail(
+    const char16_t *buf, size_t len) noexcept {
 
   const result res =
       haswell::utf16::validate_utf16_with_errors<endianness::LITTLE>(buf, len);
@@ -40179,14 +41290,26 @@ validate_utf16le_with_errors_unsplit(const char16_t *buf, size_t len) noexcept {
   }
 }
 
+simdutf_really_inline result
+validate_utf16le_with_errors_unsplit(const char16_t *buf, size_t len) noexcept {
+  const size_t done =
+      len >= haswell::utf16::utf16_blocks_min_size
+          ? haswell::utf16::validate_utf16_blocks<endianness::LITTLE>(buf, len)
+          : 0;
+  result res =
+      validate_utf16le_with_errors_unsplit_tail(buf + done, len - done);
+  res.count += done;
+  return res;
+}
+
 simdutf_warn_unused result implementation::validate_utf16le_with_errors(
     const char16_t *buf, size_t len) const noexcept {
   return aligned_split::first_error<validate_utf16le_with_errors_unsplit>(
       buf, len, aligned_split::utf16_head<endianness::LITTLE>(buf, len));
 }
 
-simdutf_really_inline result
-validate_utf16be_with_errors_unsplit(const char16_t *buf, size_t len) noexcept {
+simdutf_really_inline result validate_utf16be_with_errors_unsplit_tail(
+    const char16_t *buf, size_t len) noexcept {
   const result res =
       haswell::utf16::validate_utf16_with_errors<endianness::BIG>(buf, len);
   if (res.count != len) {
@@ -40197,6 +41320,18 @@ validate_utf16be_with_errors_unsplit(const char16_t *buf, size_t len) noexcept {
   } else {
     return res;
   }
+}
+
+simdutf_really_inline result
+validate_utf16be_with_errors_unsplit(const char16_t *buf, size_t len) noexcept {
+  const size_t done =
+      len >= haswell::utf16::utf16_blocks_min_size
+          ? haswell::utf16::validate_utf16_blocks<endianness::BIG>(buf, len)
+          : 0;
+  result res =
+      validate_utf16be_with_errors_unsplit_tail(buf + done, len - done);
+  res.count += done;
+  return res;
 }
 
 simdutf_warn_unused result implementation::validate_utf16be_with_errors(
@@ -41080,7 +42215,7 @@ utf8_length_from_latin1_unsplit(const char *input, size_t len) noexcept {
   const uint8_t *data = reinterpret_cast<const uint8_t *>(input);
   size_t answer = len / sizeof(__m256i) * sizeof(__m256i);
   size_t i = 0;
-  if (answer >= 2048) { // long strings optimization
+  if (answer >= 256) { // long strings optimization
     __m256i four_64bits = _mm256_setzero_si256();
     while (i + sizeof(__m256i) <= len) {
       __m256i runner = _mm256_setzero_si256();
@@ -41158,6 +42293,42 @@ utf16_length_from_utf32_unsplit(const char32_t *input, size_t length) noexcept {
   const __m256i v_ffff0000 = _mm256_set1_epi32((uint32_t)0xffff0000);
   size_t pos = 0;
   size_t count = 0;
+  while (pos + 32 <= length) {
+    const size_t max_chunk = size_t(1) << 28;
+    size_t chunk = (length - pos) & ~size_t(31);
+    if (chunk > max_chunk) {
+      chunk = max_chunk;
+    }
+    const size_t chunk_end = pos + chunk;
+    __m256i acc1 = v_00000000;
+    __m256i acc2 = v_00000000;
+    __m256i acc3 = v_00000000;
+    __m256i acc4 = v_00000000;
+    for (; pos < chunk_end; pos += 32) {
+      const __m256i in0 = _mm256_loadu_si256((const __m256i *)(input + pos));
+      const __m256i in1 =
+          _mm256_loadu_si256((const __m256i *)(input + pos + 8));
+      const __m256i in2 =
+          _mm256_loadu_si256((const __m256i *)(input + pos + 16));
+      const __m256i in3 =
+          _mm256_loadu_si256((const __m256i *)(input + pos + 24));
+      acc1 = _mm256_sub_epi32(
+          acc1, _mm256_cmpgt_epi32(_mm256_srli_epi32(in0, 16), v_00000000));
+      acc2 = _mm256_sub_epi32(
+          acc2, _mm256_cmpgt_epi32(_mm256_srli_epi32(in1, 16), v_00000000));
+      acc3 = _mm256_sub_epi32(
+          acc3, _mm256_cmpgt_epi32(_mm256_srli_epi32(in2, 16), v_00000000));
+      acc4 = _mm256_sub_epi32(
+          acc4, _mm256_cmpgt_epi32(_mm256_srli_epi32(in3, 16), v_00000000));
+    }
+    const __m256i acc256 = _mm256_add_epi32(_mm256_add_epi32(acc1, acc2),
+                                            _mm256_add_epi32(acc3, acc4));
+    __m128i acc = _mm_add_epi32(_mm256_castsi256_si128(acc256),
+                                _mm256_extracti128_si256(acc256, 1));
+    acc = _mm_add_epi32(acc, _mm_shuffle_epi32(acc, 0x4e));
+    acc = _mm_add_epi32(acc, _mm_shuffle_epi32(acc, 0xb1));
+    count += chunk + uint32_t(_mm_cvtsi128_si32(acc));
+  }
   for (; pos + 8 <= length; pos += 8) {
     __m256i in = _mm256_loadu_si256((__m256i *)(input + pos));
     const __m256i surrogate_bytemask =
@@ -41181,7 +42352,7 @@ simdutf_warn_unused size_t implementation::utf16_length_from_utf32(
 #if SIMDUTF_FEATURE_UTF8 && SIMDUTF_FEATURE_UTF32
 simdutf_really_inline size_t
 utf32_length_from_utf8_unsplit(const char *input, size_t length) noexcept {
-  return utf8::count_code_points(input, length);
+  return utf8::count_code_points_bytemask(input, length);
 }
 
 simdutf_warn_unused size_t implementation::utf32_length_from_utf8(
@@ -42686,6 +43857,51 @@ simdutf_really_inline size_t convert_1_2_byte_utf8_to_latin1_16(
 #if SIMDUTF_FEATURE_UTF8 && SIMDUTF_FEATURE_UTF16
 /* begin file src/ppc64/ppc64_convert_utf8_to_utf16.cpp */
 // depends on "tables/utf8_to_utf16_tables.h"
+// depends on "tables/utf8_to_latin1_tables.h"
+
+template <endianness big_endian>
+simdutf_really_inline size_t convert_1_2_byte_utf8_to_utf16_16(
+    const char *input, uint16_t leading_mask, char16_t *utf16_output) {
+  const auto in = vector_u8::load(input);
+  const auto next = vector_u8::load(input + 1);
+  const auto is_lead = in >= vector_u8(0xc0);
+  const auto combined = in.shl<6>() | (next & uint8_t(0x3f));
+  const vector_u8 low = vec_sel(in.value, combined.value, is_lead.value);
+  const vector_u8 high =
+      in.shr<2>() & vector_u8(vec_and(is_lead.value, vec_splats(uint8_t(7))));
+  const uint8_t lo = uint8_t(leading_mask);
+  const uint8_t hi = uint8_t(leading_mask >> 8);
+  uint64_t indexes[2] = {tables::utf8_to_latin1::pack_8[lo],
+                         tables::utf8_to_latin1::pack_8[hi] +
+                             0x0808080808080808};
+#if SIMDUTF_IS_BIG_ENDIAN
+  indexes[0] = __builtin_bswap64(indexes[0]);
+  indexes[1] = __builtin_bswap64(indexes[1]);
+#endif
+  const auto shuffle = vector_u8::load(indexes);
+  const auto low_packed = shuffle.lookup_16(low);
+  const auto high_packed = shuffle.lookup_16(high);
+  vec_u8_t perm_first, perm_second;
+  if (big_endian) {
+    perm_first =
+        vec_u8_t{16, 0, 17, 1, 18, 2, 19, 3, 20, 4, 21, 5, 22, 6, 23, 7};
+    perm_second =
+        vec_u8_t{24, 8, 25, 9, 26, 10, 27, 11, 28, 12, 29, 13, 30, 14, 31, 15};
+  } else {
+    perm_first =
+        vec_u8_t{0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23};
+    perm_second =
+        vec_u8_t{8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31};
+  }
+  const vector_u8 first =
+      vec_perm(low_packed.value, high_packed.value, perm_first);
+  const vector_u8 second =
+      vec_perm(low_packed.value, high_packed.value, perm_second);
+  const size_t lo_count = count_ones(lo);
+  first.store(utf16_output);
+  second.store(utf16_output + lo_count);
+  return lo_count + count_ones(hi);
+}
 
 // Convert up to 12 bytes from utf8 to utf16 using a mask indicating the
 // end of the code points. Only the least significant 12 bits of the mask
@@ -44710,30 +45926,39 @@ struct utf8_checker {
     this->error |= this->prev_incomplete;
   }
 
+  simdutf_really_inline void check_ascii_input() {
+    this->error |= this->prev_incomplete;
+  }
+
+  simdutf_really_inline void
+  check_non_ascii_input(const simd8x64<uint8_t> &input) {
+    // you might think that a for-loop would work, but under Visual Studio, it
+    // is not good enough.
+    static_assert((simd8x64<uint8_t>::NUM_CHUNKS == 2) ||
+                      (simd8x64<uint8_t>::NUM_CHUNKS == 4),
+                  "We support either two or four chunks per 64-byte block.");
+    if constexpr (simd8x64<uint8_t>::NUM_CHUNKS == 2) {
+      this->check_utf8_bytes(input.chunks[0], this->prev_input_block);
+      this->check_utf8_bytes(input.chunks[1], input.chunks[0]);
+    } else if constexpr (simd8x64<uint8_t>::NUM_CHUNKS == 4) {
+      this->check_utf8_bytes(input.chunks[0], this->prev_input_block);
+      this->check_utf8_bytes(input.chunks[1], input.chunks[0]);
+      this->check_utf8_bytes(input.chunks[2], input.chunks[1]);
+      this->check_utf8_bytes(input.chunks[3], input.chunks[2]);
+    }
+    this->prev_incomplete =
+        is_incomplete(input.chunks[simd8x64<uint8_t>::NUM_CHUNKS - 1]);
+    this->prev_input_block = input.chunks[simd8x64<uint8_t>::NUM_CHUNKS - 1];
+  }
+
   // Returns true if the whole 64-byte block was ASCII (like the icelake
   // checker). Callers that only validate can ignore the return value.
   simdutf_really_inline bool check_next_input(const simd8x64<uint8_t> &input) {
     if (simdutf_likely(is_ascii(input))) {
-      this->error |= this->prev_incomplete;
+      this->check_ascii_input();
       return true;
     } else {
-      // you might think that a for-loop would work, but under Visual Studio, it
-      // is not good enough.
-      static_assert((simd8x64<uint8_t>::NUM_CHUNKS == 2) ||
-                        (simd8x64<uint8_t>::NUM_CHUNKS == 4),
-                    "We support either two or four chunks per 64-byte block.");
-      if constexpr (simd8x64<uint8_t>::NUM_CHUNKS == 2) {
-        this->check_utf8_bytes(input.chunks[0], this->prev_input_block);
-        this->check_utf8_bytes(input.chunks[1], input.chunks[0]);
-      } else if constexpr (simd8x64<uint8_t>::NUM_CHUNKS == 4) {
-        this->check_utf8_bytes(input.chunks[0], this->prev_input_block);
-        this->check_utf8_bytes(input.chunks[1], input.chunks[0]);
-        this->check_utf8_bytes(input.chunks[2], input.chunks[1]);
-        this->check_utf8_bytes(input.chunks[3], input.chunks[2]);
-      }
-      this->prev_incomplete =
-          is_incomplete(input.chunks[simd8x64<uint8_t>::NUM_CHUNKS - 1]);
-      this->prev_input_block = input.chunks[simd8x64<uint8_t>::NUM_CHUNKS - 1];
+      this->check_non_ascii_input(input);
       return false;
     }
   }
@@ -44880,9 +46105,29 @@ bool generic_validate_utf8(const uint8_t *input, size_t length) {
   buf_block_reader<64> reader(input, length);
   size_t next_check = 1024;
   while (reader.has_full_block()) {
-    simd::simd8x64<uint8_t> in(reader.full_block());
-    if (!c.check_next_input(in) &&
-        simdutf_unlikely(reader.block_index() >= next_check)) {
+    if (is_ascii(simd::simd8x64<uint8_t>(reader.full_block()))) {
+      c.check_ascii_input();
+      reader.advance();
+      while (reader.has_full_block()) {
+        if (!is_ascii(simd::simd8x64<uint8_t>(reader.full_block()))) {
+          goto non_ascii;
+        }
+        reader.advance();
+        while (reader.block_index() + 128 < length) {
+          simd::simd8x64<uint8_t> pair(reader.full_block());
+          pair |= simd::simd8x64<uint8_t>(reader.full_block() + 64);
+          if (!is_ascii(pair)) {
+            break;
+          }
+          reader.advance();
+          reader.advance();
+        }
+      }
+      break;
+    }
+  non_ascii:
+    c.check_non_ascii_input(simd::simd8x64<uint8_t>(reader.full_block()));
+    if (simdutf_unlikely(reader.block_index() >= next_check)) {
       if (c.errors()) {
         return false;
       }
@@ -45016,6 +46261,38 @@ namespace ppc64 {
 namespace {
 namespace utf8_to_utf16 {
 using namespace simd;
+
+// In valid UTF-8, a 3-byte or 4-byte character has two adjacent continuation
+// bytes unless it starts at byte 62 (a lead at byte 63 is left for the next
+// block). Invalid input is caught by the validation as usual.
+simdutf_really_inline bool
+is_1_2_byte_utf8_block(const char *in, uint64_t utf8_continuation_mask) {
+  return (utf8_continuation_mask & (utf8_continuation_mask >> 1)) == 0 &&
+         uint8_t(in[62]) < 0xe0;
+}
+
+// Converts a block with only 1-byte and 2-byte characters, 16 bytes at a
+// time. Each chunk can write up to 8 code units past its output. A lead byte
+// at position 63 is left for the next block, so blocks still start on a code
+// point.
+template <endianness endian>
+simdutf_really_inline size_t convert_1_2_byte_utf8_block_to_utf16(
+    const char *in, uint64_t utf8_leading_mask, char16_t *&utf16_output) {
+  size_t consumed = 64;
+  if (uint8_t(in[63]) >= 0xc0) {
+    utf8_leading_mask &= ~(uint64_t(1) << 63);
+    consumed = 63;
+  }
+  utf16_output += convert_1_2_byte_utf8_to_utf16_16<endian>(
+      in, uint16_t(utf8_leading_mask), utf16_output);
+  utf16_output += convert_1_2_byte_utf8_to_utf16_16<endian>(
+      in + 16, uint16_t(utf8_leading_mask >> 16), utf16_output);
+  utf16_output += convert_1_2_byte_utf8_to_utf16_16<endian>(
+      in + 32, uint16_t(utf8_leading_mask >> 32), utf16_output);
+  utf16_output += convert_1_2_byte_utf8_to_utf16_16<endian>(
+      in + 48, uint16_t(utf8_leading_mask >> 48), utf16_output);
+  return consumed;
+}
 
 simdutf_really_inline simd8<uint8_t>
 check_special_cases(const simd8<uint8_t> input, const simd8<uint8_t> prev1) {
@@ -45226,6 +46503,11 @@ struct validating_transcoder {
           return 0; // error
         }
         uint64_t utf8_leading_mask = ~utf8_continuation_mask;
+        if (is_1_2_byte_utf8_block(in + pos, utf8_continuation_mask)) {
+          pos += convert_1_2_byte_utf8_block_to_utf16<endian>(
+              in + pos, utf8_leading_mask, utf16_output);
+          continue;
+        }
         uint64_t utf8_end_of_code_point_mask = utf8_leading_mask >> 1;
         // We process in blocks of up to 12 bytes except possibly
         // for fast paths which may process up to 16 bytes. For the
@@ -45331,6 +46613,11 @@ struct validating_transcoder {
           return res;
         }
         uint64_t utf8_leading_mask = ~utf8_continuation_mask;
+        if (is_1_2_byte_utf8_block(in + pos, utf8_continuation_mask)) {
+          pos += convert_1_2_byte_utf8_block_to_utf16<endian>(
+              in + pos, utf8_leading_mask, utf16_output);
+          continue;
+        }
         uint64_t utf8_end_of_code_point_mask = utf8_leading_mask >> 1;
         // We process in blocks of up to 12 bytes except possibly
         // for fast paths which may process up to 16 bytes. For the
@@ -45405,6 +46692,9 @@ simdutf_warn_unused size_t convert_valid(const char *input, size_t size,
   // generic directory.
   size_t pos = 0;
   char16_t *start{utf16_output};
+  // After a 1-byte/2-byte block, convert_1_2_byte_utf8_block_to_utf16 writes
+  // at most 5 code units past its output (the last 8 bytes hold at least 3
+  // leading bytes), and 16 valid bytes always give at least 6 code units.
   const size_t safety_margin = 16; // to avoid overruns!
   while (pos + 64 + safety_margin <= size) {
     // this loop could be unrolled further. For example, we could process the
@@ -45422,6 +46712,11 @@ simdutf_warn_unused size_t convert_valid(const char *input, size_t size,
       // -65 is 0b10111111 in two-complement's, so largest possible continuation
       // byte
       uint64_t utf8_leading_mask = ~utf8_continuation_mask;
+      if (is_1_2_byte_utf8_block(input + pos, utf8_continuation_mask)) {
+        pos += convert_1_2_byte_utf8_block_to_utf16<endian>(
+            input + pos, utf8_leading_mask, utf16_output);
+        continue;
+      }
       // The *start* of code points is not so useful, rather, we want the *end*
       // of code points.
       uint64_t utf8_end_of_code_point_mask = utf8_leading_mask >> 1;
@@ -46000,6 +47295,13 @@ count_code_points_bytemask(const char *in, size_t size) {
     }
   }
 
+  for (; pos + N <= size; pos += N) {
+    const auto input =
+        simd8<int8_t>::load(reinterpret_cast<const int8_t *>(in + pos));
+    local -= vector_u8(input > int8_t(-65));
+    iterations += 1;
+  }
+
   if (iterations > 0) {
     count += local.sum_bytes();
   }
@@ -46245,10 +47547,9 @@ const result validate_utf16_with_errors(const char16_t *input, size_t size) {
 }
 
 template <endianness big_endian>
-const result validate_utf16_as_ascii_with_errors(const char16_t *input,
-                                                 size_t size) {
+bool validate_utf16_as_ascii(const char16_t *input, size_t size) {
   if (simdutf_unlikely(size == 0)) {
-    return result(error_code::SUCCESS, 0);
+    return true;
   }
   size_t pos = 0;
   for (; pos < size / 32 * 32; pos += 32) {
@@ -46259,22 +47560,12 @@ const result validate_utf16_as_ascii_with_errors(const char16_t *input,
     }
     uint64_t matches = input_vec.lteq(uint16_t(0x7f));
     if (~matches) {
-      // Found a match, return the first one
-      int index = trailing_zeroes(~matches) / 2;
-      return result(error_code::TOO_LARGE, pos + index);
+      return false;
     }
   }
 
   // Scalar tail
-  while (pos < size) {
-
-    char16_t v = scalar::utf16::swap_if_needed<big_endian>(input[pos]);
-    if (v > 0x7F) {
-      return result(error_code::TOO_LARGE, pos);
-    }
-    pos++;
-  }
-  return result(error_code::SUCCESS, size);
+  return scalar::utf16::validate_as_ascii<big_endian>(input + pos, size - pos);
 }
 
 } // namespace utf16
@@ -46448,6 +47739,29 @@ simdutf_really_inline bool validate(const char32_t *input, size_t size) {
 
   constexpr size_t N = vector_u32::ELEMENTS;
 
+  auto has_error = [&]() {
+    const auto too_large = currentmax > standardmax;
+    const auto surrogate = currentoffsetmax > standardoffsetmax;
+    return (too_large | surrogate).any();
+  };
+
+  while (end - input >= 256) {
+    for (size_t i = 0; i < 256; i += N) {
+      auto in = vector_u32(input + i);
+      if constexpr (!match_system(endianness::BIG)) {
+        in.swap_bytes();
+      }
+      currentmax = max(currentmax, in);
+      currentoffsetmax = max(currentoffsetmax, in + offset);
+    }
+    input += 256;
+    if (has_error()) {
+      return false;
+    }
+    currentmax = vector_u32::zero();
+    currentoffsetmax = vector_u32::zero();
+  }
+
   while (input + N < end) {
     auto in = vector_u32(input);
     if constexpr (!match_system(endianness::BIG)) {
@@ -46459,13 +47773,7 @@ simdutf_really_inline bool validate(const char32_t *input, size_t size) {
     input += N;
   }
 
-  const auto too_large = currentmax > standardmax;
-  if (too_large.any()) {
-    return false;
-  }
-
-  const auto surrogate = currentoffsetmax > standardoffsetmax;
-  if (surrogate.any()) {
+  if (has_error()) {
     return false;
   }
 
@@ -46481,18 +47789,61 @@ simdutf_really_inline result validate_with_errors(const char32_t *input,
     return result(error_code::SUCCESS, 0);
   }
 
+  using vector_u32 = simd32<uint32_t>;
+  constexpr size_t N = vector_u32::ELEMENTS;
+
+  if (size <= N) {
+    return scalar::utf32::validate_with_errors(input, size);
+  }
+
   const char32_t *start = input;
   const char32_t *end = input + size;
-
-  using vector_u32 = simd32<uint32_t>;
 
   const auto standardmax = vector_u32::splat(0x10ffff + 1);
   const auto surrogate_mask = vector_u32::splat(0xfffff800);
   const auto surrogate_byte = vector_u32::splat(0x0000d800);
 
-  constexpr size_t N = vector_u32::ELEMENTS;
+  const auto offset = vector_u32::splat(0xffff2000);
+  const auto standardoffsetmax = vector_u32::splat(0xfffff7ff);
+  const auto standardmax_inclusive = vector_u32::splat(0x10ffff);
 
-  while (input + N < end) {
+  // An error in the first vector must not load the next three.
+  {
+    auto in = vector_u32(input);
+    if constexpr (!match_system(endianness::BIG)) {
+      in.swap_bytes();
+    }
+
+    const auto too_large = in >= standardmax;
+    const auto surrogate = (in & surrogate_mask) == surrogate_byte;
+    if (simdutf_unlikely((too_large | surrogate).any())) {
+      return scalar::utf32::validate_with_errors(input, end - input);
+    }
+    input += N;
+  }
+
+  // Compare the count first. Forming input + 4 * N on a shorter buffer
+  // steps past the one-past-the-end pointer.
+  while (static_cast<size_t>(end - input) > 4 * N) {
+    const auto in0 = vector_u32(input);
+    const auto in1 = vector_u32(input + N);
+    const auto in2 = vector_u32(input + 2 * N);
+    const auto in3 = vector_u32(input + 3 * N);
+
+    const auto currentmax = max(max(in0, in1), max(in2, in3));
+    const auto currentoffsetmax =
+        max(max(in0 + offset, in1 + offset), max(in2 + offset, in3 + offset));
+
+    const auto bad = (currentmax > standardmax_inclusive) |
+                     (currentoffsetmax > standardoffsetmax);
+    if (simdutf_unlikely(bad.any())) {
+      break;
+    }
+
+    input += 4 * N;
+  }
+
+  while (static_cast<size_t>(end - input) > N) {
     auto in = vector_u32(input);
     if constexpr (!match_system(endianness::BIG)) {
       in.swap_bytes();
@@ -47130,6 +48481,8 @@ compress_decode_base64(char *dst, const chartype *src, size_t srclen,
           b.to_base64_mask<base64_url, ignore_garbage, default_or_url>(&error);
       if (!ignore_garbage && error) {
         const size_t error_offset = trailing_zeroes(error);
+        dst += scalar::base64::decode_quanta_before_error(
+            dst, buffer, bufferptr, src, src + error_offset, to_base64);
         return {error_code::INVALID_BASE64_CHARACTER,
                 size_t(src - srcinit + error_offset), size_t(dst - dstinit)};
       }
@@ -47202,6 +48555,8 @@ compress_decode_base64(char *dst, const chartype *src, size_t srclen,
       *bufferptr = char(val);
       if (!ignore_garbage &&
           (!scalar::base64::is_eight_byte(*src) || val > 64)) {
+        dst += scalar::base64::decode_quanta_before_error(
+            dst, buffer, bufferptr, src, src, to_base64);
         return {error_code::INVALID_BASE64_CHARACTER, size_t(src - srcinit),
                 size_t(dst - dstinit)};
       }
@@ -47318,37 +48673,36 @@ namespace ppc64 {
 namespace {
 namespace util {
 
-simdutf_really_inline const char *find(const char *start, const char *end,
-                                       char character) noexcept {
-  // Handle empty or invalid range
-  if (start >= end)
-    return end;
-  // Align the start pointer to 64 bytes
-  uintptr_t misalignment = reinterpret_cast<uintptr_t>(start) % 64;
-  if (misalignment != 0) {
-    size_t adjustment = 64 - misalignment;
-    if (size_t(end - start) < adjustment) {
-      adjustment = end - start;
-    }
-    for (size_t i = 0; i < adjustment; i++) {
-      if (start[i] == character) {
-        return start + i;
-      }
-    }
-    start += adjustment;
+// Fewer characters than a vector holds, but at least one: 8 bytes at a time,
+// then one by one.
+template <typename char_type>
+simdutf_really_inline const char_type *
+find_short(const char_type *start, const char_type *end,
+           char_type character) noexcept {
+  if (*start == character) {
+    return start;
   }
-
-  // Main loop for 64-byte aligned data
-  for (; size_t(end - start) >= 64; start += 64) {
-    simd8x64<uint8_t> input(reinterpret_cast<const uint8_t *>(start));
-    uint64_t matches = input.eq(uint8_t(character));
-    if (matches != 0) {
-      // Found a match, return the first one
-      int index = trailing_zeroes(matches);
-      return start + index;
+  constexpr size_t step = sizeof(uint64_t) / sizeof(char_type);
+  constexpr uint64_t ones =
+      sizeof(char_type) == 1 ? 0x0101010101010101 : 0x0001000100010001;
+  constexpr uint64_t highs = ones << (8 * sizeof(char_type) - 1);
+  const uint64_t needle = ones * (sizeof(char_type) == 1 ? uint8_t(character)
+                                                         : uint16_t(character));
+  for (; size_t(end - start) >= step; start += step) {
+    uint64_t word;
+    std::memcpy(&word, start, sizeof(word));
+    word ^= needle;
+    // Non-zero if and only if a character of word is zero. The lowest bit set
+    // is then in the first such character, in little-endian order.
+    const uint64_t zeros = (word - ones) & ~word & highs;
+    if (zeros != 0) {
+#if SIMDUTF_IS_BIG_ENDIAN
+      break; // the loop below locates it
+#else
+      return start + size_t(trailing_zeroes(zeros)) / (8 * sizeof(char_type));
+#endif
     }
   }
-  // Handle remaining bytes with scalar loop
   for (; start < end; ++start) {
     if (*start == character) {
       return start;
@@ -47357,43 +48711,124 @@ simdutf_really_inline const char *find(const char *start, const char *end,
   return end;
 }
 
-simdutf_really_inline const char16_t *
-find(const char16_t *start, const char16_t *end, char16_t character) noexcept {
+template <typename unsigned_type, typename vector, typename char_type>
+simdutf_really_inline auto
+find_matches(const char_type *ptr,
+             const vector needle) noexcept -> decltype(needle == needle) {
+  return vector::load(reinterpret_cast<const unsigned_type *>(ptr)) == needle;
+}
+
+// vector is simd8<uint8_t> for char and simd16<uint16_t> for char16_t.
+template <typename vector, typename unsigned_type, typename char_type>
+simdutf_really_inline const char_type *find_impl(const char_type *start,
+                                                 const char_type *end,
+                                                 char_type character) noexcept {
   // Handle empty or invalid range
-  if (start >= end)
+  if (start >= end) {
     return end;
-  // Align the start pointer to 64 bytes if misalignment is even
-  uintptr_t misalignment = reinterpret_cast<uintptr_t>(start) % 64;
-  if (misalignment != 0 && misalignment % 2 == 0) {
-    size_t adjustment = (64 - misalignment) / sizeof(char16_t);
-    if (size_t(end - start) < adjustment) {
-      adjustment = end - start;
+  }
+  constexpr size_t step = sizeof(vector) / sizeof(char_type);
+  // to_bitmask() has one bit per byte
+  constexpr int bits = int(sizeof(char_type));
+  if (size_t(end - start) < step) {
+    return find_short(start, end, character);
+  }
+  const vector needle = vector::splat(unsigned_type(character));
+
+  // Unless start is aligned: one unaligned vector, then continue from the next
+  // vector boundary. The two may overlap. (A char16_t pointer at an odd address
+  // stays unaligned.)
+  uint64_t mask;
+  const size_t misalignment =
+      reinterpret_cast<uintptr_t>(start) % sizeof(vector);
+  if (misalignment != 0) {
+    mask = find_matches<unsigned_type>(start, needle).to_bitmask();
+    if (mask != 0) {
+      return start + trailing_zeroes(mask) / bits;
     }
-    for (size_t i = 0; i < adjustment; i++) {
-      if (start[i] == character) {
-        return start + i;
-      }
-    }
-    start += adjustment;
+    start += step - misalignment / sizeof(char_type);
   }
 
-  // Main loop for 64-byte aligned data
-  for (; size_t(end - start) >= 32; start += 32) {
-    simd16x32<uint16_t> input(reinterpret_cast<const uint16_t *>(start));
-    uint64_t matches = input.eq(uint16_t(character));
-    if (matches != 0) {
-      // Found a match, return the first one
-      int index = trailing_zeroes(matches) / 2;
-      return start + index;
+  // One test for four vectors. A match is located from the masks, with no
+  // second branch: a delimiter that moves between halves is unpredictable.
+  // Each to_bitmask() is one bit per byte. 16-byte masks all fit in one
+  // word; 32-byte masks fit as a pair.
+  static_assert(sizeof(vector) == 16 || sizeof(vector) == 32,
+                "find packs at most two vector masks into a 64-bit word");
+  // With 32-byte vectors the loop below covers 128 bytes. A packed test of
+  // the first 64 bytes returns a match there after two vectors. Both halves
+  // share that one test. With 16-byte vectors the loop already covers 64
+  // bytes, so the test is compiled out.
+  if constexpr (sizeof(vector) == 32) {
+    if (size_t(end - start) >= 4 * step) {
+      const auto m0 = find_matches<unsigned_type>(start, needle);
+      const auto m1 = find_matches<unsigned_type>(start + step, needle);
+      mask = uint64_t(m0.to_bitmask()) |
+             (uint64_t(m1.to_bitmask()) << sizeof(vector));
+      if (mask != 0) {
+        return start + trailing_zeroes(mask) / bits;
+      }
+      start += 2 * step;
     }
   }
-  // Handle remaining elements with scalar loop
-  for (; start < end; ++start) {
-    if (*start == character) {
-      return start;
+  for (; size_t(end - start) >= 4 * step; start += 4 * step) {
+    const auto m0 = find_matches<unsigned_type>(start, needle);
+    const auto m1 = find_matches<unsigned_type>(start + step, needle);
+    const auto m2 = find_matches<unsigned_type>(start + 2 * step, needle);
+    const auto m3 = find_matches<unsigned_type>(start + 3 * step, needle);
+    if (((m0 | m1) | (m2 | m3)).to_bitmask() != 0) {
+      if constexpr (sizeof(vector) == 16) {
+        mask = uint64_t(m0.to_bitmask()) | (uint64_t(m1.to_bitmask()) << 16) |
+               (uint64_t(m2.to_bitmask()) << 32) |
+               (uint64_t(m3.to_bitmask()) << 48);
+      } else {
+        const uint64_t low = uint64_t(m0.to_bitmask()) |
+                             (uint64_t(m1.to_bitmask()) << sizeof(vector));
+        const uint64_t high = uint64_t(m2.to_bitmask()) |
+                              (uint64_t(m3.to_bitmask()) << sizeof(vector));
+        const uint64_t pick_high = uint64_t(0) - uint64_t(low == 0);
+        mask = low | (high & pick_high);
+        start += (2 * step) & size_t(pick_high);
+      }
+      return start + trailing_zeroes(mask) / bits;
+    }
+  }
+  // Two vectors, one test. Separate tests mispredict on a 64-byte record
+  // whose single match moves between the two 32-byte halves.
+  for (; size_t(end - start) >= 2 * step; start += 2 * step) {
+    const auto m0 = find_matches<unsigned_type>(start, needle);
+    const auto m1 = find_matches<unsigned_type>(start + step, needle);
+    mask = uint64_t(m0.to_bitmask()) |
+           (uint64_t(m1.to_bitmask()) << sizeof(vector));
+    if (mask != 0) {
+      return start + trailing_zeroes(mask) / bits;
+    }
+  }
+  for (; size_t(end - start) >= step; start += step) {
+    mask = find_matches<unsigned_type>(start, needle).to_bitmask();
+    if (mask != 0) {
+      return start + trailing_zeroes(mask) / bits;
+    }
+  }
+  // The last vector ends at end, and overlaps what we have already searched.
+  if (start < end) {
+    start = end - step;
+    mask = find_matches<unsigned_type>(start, needle).to_bitmask();
+    if (mask != 0) {
+      return start + trailing_zeroes(mask) / bits;
     }
   }
   return end;
+}
+
+simdutf_really_inline const char *find(const char *start, const char *end,
+                                       char character) noexcept {
+  return find_impl<simd8<uint8_t>, uint8_t>(start, end, character);
+}
+
+simdutf_really_inline const char16_t *
+find(const char16_t *start, const char16_t *end, char16_t character) noexcept {
+  return find_impl<simd16<uint16_t>, uint16_t>(start, end, character);
 }
 
 } // namespace util
@@ -47566,17 +49001,13 @@ simdutf_warn_unused result implementation::validate_ascii_with_errors(
 simdutf_warn_unused bool
 implementation::validate_utf16le_as_ascii(const char16_t *buf,
                                           size_t len) const noexcept {
-  return ppc64::utf16::validate_utf16_as_ascii_with_errors<endianness::LITTLE>(
-             buf, len)
-             .error == SUCCESS;
+  return ppc64::utf16::validate_utf16_as_ascii<endianness::LITTLE>(buf, len);
 }
 
 simdutf_warn_unused bool
 implementation::validate_utf16be_as_ascii(const char16_t *buf,
                                           size_t len) const noexcept {
-  return ppc64::utf16::validate_utf16_as_ascii_with_errors<endianness::BIG>(buf,
-                                                                            len)
-             .error == SUCCESS;
+  return ppc64::utf16::validate_utf16_as_ascii<endianness::BIG>(buf, len);
 }
 #endif // SIMDUTF_FEATURE_UTF16 && SIMDUTF_FEATURE_ASCII
 #if SIMDUTF_FEATURE_UTF16 || SIMDUTF_FEATURE_DETECT_ENCODING
@@ -48504,10 +49935,16 @@ rvv_utf32_length_from_utf16(const char16_t *src, size_t len) {
   for (size_t vl; len > 0; len -= vl, src += vl) {
     vl = __riscv_vsetvl_e16m8(len);
     vuint16m8_t v = __riscv_vle16_v_u16m8((uint16_t *)src, vl);
-    v = simdutf_byteflip<bflip>(v, vl);
-    vbool2_t notHigh =
-        __riscv_vmor_mm_b2(__riscv_vmsgtu_vx_u16m8_b2(v, 0xDFFF, vl),
-                           __riscv_vmsltu_vx_u16m8_b2(v, 0xDC00, vl), vl);
+    vbool2_t notHigh;
+    if constexpr (bflip == simdutf_ByteFlip::V) {
+      notHigh = __riscv_vmsne_vx_u16m8_b2(__riscv_vand_vx_u16m8(v, 0x00FC, vl),
+                                          0x00DC, vl);
+    } else {
+      v = simdutf_byteflip<bflip>(v, vl);
+      notHigh =
+          __riscv_vmor_mm_b2(__riscv_vmsgtu_vx_u16m8_b2(v, 0xDFFF, vl),
+                             __riscv_vmsltu_vx_u16m8_b2(v, 0xDC00, vl), vl);
+    }
     count += __riscv_vcpop_m_b2(notHigh, vl);
   }
   return count;
@@ -48560,13 +49997,24 @@ rvv_utf8_length_from_utf16(const char16_t *src, size_t len) {
   for (size_t vl; len > 0; len -= vl, src += vl) {
     vl = __riscv_vsetvl_e16m8(len);
     vuint16m8_t v = __riscv_vle16_v_u16m8((uint16_t *)src, vl);
-    v = simdutf_byteflip<bflip>(v, vl);
-    vbool2_t m234 = __riscv_vmsgtu_vx_u16m8_b2(v, 0x7F, vl);
-    vbool2_t m34 = __riscv_vmsgtu_vx_u16m8_b2(v, 0x7FF, vl);
-    vbool2_t notSur =
-        __riscv_vmor_mm_b2(__riscv_vmsltu_vx_u16m8_b2(v, 0xD800, vl),
-                           __riscv_vmsgtu_vx_u16m8_b2(v, 0xDFFF, vl), vl);
-    vbool2_t m3 = __riscv_vmand_mm_b2(m34, notSur, vl);
+    vbool2_t m234, m3;
+    if constexpr (bflip == simdutf_ByteFlip::V) {
+      // The original high byte is in bits 0..7 of each loaded code unit.
+      m234 = __riscv_vmsne_vx_u16m8_b2(__riscv_vand_vx_u16m8(v, 0x80FF, vl), 0,
+                                       vl);
+      vuint16m8_t high_group = __riscv_vand_vx_u16m8(v, 0x00F8, vl);
+      vbool2_t m34 = __riscv_vmsne_vx_u16m8_b2(high_group, 0, vl);
+      vbool2_t notSur = __riscv_vmsne_vx_u16m8_b2(high_group, 0x00D8, vl);
+      m3 = __riscv_vmand_mm_b2(m34, notSur, vl);
+    } else {
+      v = simdutf_byteflip<bflip>(v, vl);
+      m234 = __riscv_vmsgtu_vx_u16m8_b2(v, 0x7F, vl);
+      vbool2_t m34 = __riscv_vmsgtu_vx_u16m8_b2(v, 0x7FF, vl);
+      vbool2_t notSur =
+          __riscv_vmor_mm_b2(__riscv_vmsltu_vx_u16m8_b2(v, 0xD800, vl),
+                             __riscv_vmsgtu_vx_u16m8_b2(v, 0xDFFF, vl), vl);
+      m3 = __riscv_vmand_mm_b2(m34, notSur, vl);
+    }
     count += vl + __riscv_vcpop_m_b2(m234, vl) + __riscv_vcpop_m_b2(m3, vl);
   }
   return count;
@@ -48637,15 +50085,25 @@ simdutf_warn_unused size_t implementation::utf16_length_from_utf32(
 #if SIMDUTF_FEATURE_ASCII
 simdutf_warn_unused bool
 implementation::validate_ascii(const char *src, size_t len) const noexcept {
+  constexpr size_t check_interval = 4096;
   size_t vlmax = __riscv_vsetvlmax_e8m8();
+  const size_t step = vlmax > check_interval ? vlmax : check_interval;
   vint8m8_t mask = __riscv_vmv_v_x_i8m8(0, vlmax);
-  for (size_t vl; len > 0; len -= vl, src += vl) {
-    vl = __riscv_vsetvl_e8m8(len);
-    vint8m8_t v = __riscv_vle8_v_i8m8((int8_t *)src, vl);
-    mask = __riscv_vor_vv_i8m8_tu(mask, mask, v, vl);
+  while (len > 0) {
+    size_t chunk = len < step ? len : step;
+    len -= chunk;
+    for (size_t vl; chunk > 0; chunk -= vl, src += vl) {
+      vl = __riscv_vsetvl_e8m8(chunk);
+      vint8m8_t v = __riscv_vle8_v_i8m8((int8_t *)src, vl);
+      mask = __riscv_vor_vv_i8m8_tu(mask, mask, v, vl);
+    }
+    long idx =
+        __riscv_vfirst_m_b1(__riscv_vmslt_vx_i8m8_b1(mask, 0, vlmax), vlmax);
+    if (simdutf_unlikely(idx >= 0)) {
+      return false;
+    }
   }
-  return __riscv_vfirst_m_b1(__riscv_vmslt_vx_i8m8_b1(mask, 0, vlmax), vlmax) <
-         0;
+  return true;
 }
 
 simdutf_warn_unused result implementation::validate_ascii_with_errors(
@@ -50184,9 +51642,11 @@ size_t encode_base64_rvv(char *dst, const char *src, size_t srclen,
       break;
 
     // 3-way deinterleaved load: a[k]=src[3k], b[k]=src[3k+1], c[k]=src[3k+2]
-    vuint8m2_t a = __riscv_vlse8_v_u8m2((const uint8_t *)src + i, 3, vl);
-    vuint8m2_t b = __riscv_vlse8_v_u8m2((const uint8_t *)src + i + 1, 3, vl);
-    vuint8m2_t c = __riscv_vlse8_v_u8m2((const uint8_t *)src + i + 2, 3, vl);
+    const vuint8m2x3_t abc =
+        __riscv_vlseg3e8_v_u8m2x3((const uint8_t *)src + i, vl);
+    vuint8m2_t a = __riscv_vget_v_u8m2x3_u8m2(abc, 0);
+    vuint8m2_t b = __riscv_vget_v_u8m2x3_u8m2(abc, 1);
+    vuint8m2_t c = __riscv_vget_v_u8m2x3_u8m2(abc, 2);
 
     // Extract 6-bit indices from each triplet
     vuint8m2_t idx0 = __riscv_vsrl_vx_u8m2(a, 2, vl);
@@ -50215,10 +51675,17 @@ size_t encode_base64_rvv(char *dst, const char *src, size_t srclen,
       }
 
       // 4-way interleaved store
-      __riscv_vsse8_v_u8m2(out, 4, out0, vl);
-      __riscv_vsse8_v_u8m2(out + 1, 4, out1, vl);
-      __riscv_vsse8_v_u8m2(out + 2, 4, out2, vl);
-      __riscv_vsse8_v_u8m2(out + 3, 4, out3, vl);
+#if defined(__clang__) && __clang_major__ < 18
+      // Clang 17 does not provide tuple vundefined intrinsics.
+      vuint8m2x4_t output_tuple{};
+#else
+      vuint8m2x4_t output_tuple = __riscv_vundefined_u8m2x4();
+#endif
+      output_tuple = __riscv_vset_v_u8m2_u8m2x4(output_tuple, 0, out0);
+      output_tuple = __riscv_vset_v_u8m2_u8m2x4(output_tuple, 1, out1);
+      output_tuple = __riscv_vset_v_u8m2_u8m2x4(output_tuple, 2, out2);
+      output_tuple = __riscv_vset_v_u8m2_u8m2x4(output_tuple, 3, out3);
+      __riscv_vsseg4e8_v_u8m2x4(out, output_tuple, vl);
 
       if (offset + chunk <= line_length) {
         out += chunk;
@@ -50233,10 +51700,17 @@ size_t encode_base64_rvv(char *dst, const char *src, size_t srclen,
       }
     } else {
       // 4-way interleaved store
-      __riscv_vsse8_v_u8m2(out, 4, out0, vl);
-      __riscv_vsse8_v_u8m2(out + 1, 4, out1, vl);
-      __riscv_vsse8_v_u8m2(out + 2, 4, out2, vl);
-      __riscv_vsse8_v_u8m2(out + 3, 4, out3, vl);
+#if defined(__clang__) && __clang_major__ < 18
+      // Clang 17 does not provide tuple vundefined intrinsics.
+      vuint8m2x4_t output_tuple{};
+#else
+      vuint8m2x4_t output_tuple = __riscv_vundefined_u8m2x4();
+#endif
+      output_tuple = __riscv_vset_v_u8m2_u8m2x4(output_tuple, 0, out0);
+      output_tuple = __riscv_vset_v_u8m2_u8m2x4(output_tuple, 1, out1);
+      output_tuple = __riscv_vset_v_u8m2_u8m2x4(output_tuple, 2, out2);
+      output_tuple = __riscv_vset_v_u8m2_u8m2x4(output_tuple, 3, out3);
+      __riscv_vsseg4e8_v_u8m2x4(out, output_tuple, vl);
       out += chunk;
     }
 
@@ -50258,6 +51732,9 @@ size_t encode_base64(char *dst, const char *src, size_t srclen,
 /* begin file src/rvv/rvv_find.cpp */
 const char *implementation::find(const char *start, const char *end,
                                  char character) const noexcept {
+  // Handle empty or invalid range, as the other implementations do.
+  if (start >= end)
+    return end;
   const char *src = start;
   for (size_t len = end - start, vl; len > 0; len -= vl, src += vl) {
     vl = __riscv_vsetvl_e8m8(len);
@@ -50272,6 +51749,9 @@ const char *implementation::find(const char *start, const char *end,
 
 const char16_t *implementation::find(const char16_t *start, const char16_t *end,
                                      char16_t character) const noexcept {
+  // Handle empty or invalid range, as the other implementations do.
+  if (start >= end)
+    return end;
   const char16_t *src = start;
   for (size_t len = end - start, vl; len > 0; len -= vl, src += vl) {
     vl = __riscv_vsetvl_e16m8(len);
@@ -50899,15 +52379,52 @@ sse_convert_latin1_to_utf32(const char *buf, size_t len,
 #if SIMDUTF_FEATURE_UTF8 && SIMDUTF_FEATURE_UTF16
 /* begin file src/westmere/sse_convert_utf8_to_utf16.cpp */
 // depends on "tables/utf8_to_utf16_tables.h"
+// depends on "tables/utf8_to_latin1_tables.h"
+
+template <endianness big_endian>
+simdutf_really_inline size_t convert_1_2_byte_utf8_to_utf16_16(
+    const char *input, uint16_t leading_mask, char16_t *utf16_output) {
+  const __m128i in = _mm_loadu_si128(reinterpret_cast<const __m128i *>(input));
+  const __m128i next =
+      _mm_loadu_si128(reinterpret_cast<const __m128i *>(input + 1));
+  const __m128i combined = _mm_or_si128(
+      _mm_and_si128(_mm_slli_epi16(in, 6), _mm_set1_epi8(char(0xc0))),
+      _mm_and_si128(next, _mm_set1_epi8(0x3f)));
+  const __m128i low =
+      _mm_blendv_epi8(in, combined, _mm_and_si128(in, _mm_add_epi8(in, in)));
+  const __m128i high =
+      _mm_and_si128(_mm_and_si128(_mm_srli_epi16(in, 2), _mm_set1_epi8(0x07)),
+                    _mm_cmplt_epi8(in, _mm_setzero_si128()));
+  const uint8_t lo = uint8_t(leading_mask);
+  const uint8_t hi = uint8_t(leading_mask >> 8);
+  const __m128i shuffle = _mm_set_epi64x(
+      int64_t(tables::utf8_to_latin1::pack_8[hi] + 0x0808080808080808),
+      int64_t(tables::utf8_to_latin1::pack_8[lo]));
+  const __m128i low_packed = _mm_shuffle_epi8(low, shuffle);
+  const __m128i high_packed = _mm_shuffle_epi8(high, shuffle);
+  __m128i first, second;
+  if constexpr (match_system(big_endian)) {
+    first = _mm_unpacklo_epi8(low_packed, high_packed);
+    second = _mm_unpackhi_epi8(low_packed, high_packed);
+  } else {
+    first = _mm_unpacklo_epi8(high_packed, low_packed);
+    second = _mm_unpackhi_epi8(high_packed, low_packed);
+  }
+  const size_t lo_count = count_ones(lo);
+  _mm_storeu_si128(reinterpret_cast<__m128i *>(utf16_output), first);
+  _mm_storeu_si128(reinterpret_cast<__m128i *>(utf16_output + lo_count),
+                   second);
+  return lo_count + count_ones(hi);
+}
 
 // Convert up to 12 bytes from utf8 to utf16 using a mask indicating the
 // end of the code points. Only the least significant 12 bits of the mask
 // are accessed.
 // It returns how many bytes were consumed (up to 12).
 template <endianness big_endian>
-size_t convert_masked_utf8_to_utf16(const char *input,
-                                    uint64_t utf8_end_of_code_point_mask,
-                                    char16_t *&utf16_output) {
+simdutf_really_inline size_t convert_masked_utf8_to_utf16(
+    const char *input, uint64_t utf8_end_of_code_point_mask,
+    char16_t *&utf16_output) {
   // we use an approach where we try to process up to 12 input bytes.
   // Why 12 input bytes and not 16? Because we are concerned with the size of
   // the lookup tables. Also 12 is nicely divisible by two and three.
@@ -54038,30 +55555,39 @@ struct utf8_checker {
     this->error |= this->prev_incomplete;
   }
 
+  simdutf_really_inline void check_ascii_input() {
+    this->error |= this->prev_incomplete;
+  }
+
+  simdutf_really_inline void
+  check_non_ascii_input(const simd8x64<uint8_t> &input) {
+    // you might think that a for-loop would work, but under Visual Studio, it
+    // is not good enough.
+    static_assert((simd8x64<uint8_t>::NUM_CHUNKS == 2) ||
+                      (simd8x64<uint8_t>::NUM_CHUNKS == 4),
+                  "We support either two or four chunks per 64-byte block.");
+    if constexpr (simd8x64<uint8_t>::NUM_CHUNKS == 2) {
+      this->check_utf8_bytes(input.chunks[0], this->prev_input_block);
+      this->check_utf8_bytes(input.chunks[1], input.chunks[0]);
+    } else if constexpr (simd8x64<uint8_t>::NUM_CHUNKS == 4) {
+      this->check_utf8_bytes(input.chunks[0], this->prev_input_block);
+      this->check_utf8_bytes(input.chunks[1], input.chunks[0]);
+      this->check_utf8_bytes(input.chunks[2], input.chunks[1]);
+      this->check_utf8_bytes(input.chunks[3], input.chunks[2]);
+    }
+    this->prev_incomplete =
+        is_incomplete(input.chunks[simd8x64<uint8_t>::NUM_CHUNKS - 1]);
+    this->prev_input_block = input.chunks[simd8x64<uint8_t>::NUM_CHUNKS - 1];
+  }
+
   // Returns true if the whole 64-byte block was ASCII (like the icelake
   // checker). Callers that only validate can ignore the return value.
   simdutf_really_inline bool check_next_input(const simd8x64<uint8_t> &input) {
     if (simdutf_likely(is_ascii(input))) {
-      this->error |= this->prev_incomplete;
+      this->check_ascii_input();
       return true;
     } else {
-      // you might think that a for-loop would work, but under Visual Studio, it
-      // is not good enough.
-      static_assert((simd8x64<uint8_t>::NUM_CHUNKS == 2) ||
-                        (simd8x64<uint8_t>::NUM_CHUNKS == 4),
-                    "We support either two or four chunks per 64-byte block.");
-      if constexpr (simd8x64<uint8_t>::NUM_CHUNKS == 2) {
-        this->check_utf8_bytes(input.chunks[0], this->prev_input_block);
-        this->check_utf8_bytes(input.chunks[1], input.chunks[0]);
-      } else if constexpr (simd8x64<uint8_t>::NUM_CHUNKS == 4) {
-        this->check_utf8_bytes(input.chunks[0], this->prev_input_block);
-        this->check_utf8_bytes(input.chunks[1], input.chunks[0]);
-        this->check_utf8_bytes(input.chunks[2], input.chunks[1]);
-        this->check_utf8_bytes(input.chunks[3], input.chunks[2]);
-      }
-      this->prev_incomplete =
-          is_incomplete(input.chunks[simd8x64<uint8_t>::NUM_CHUNKS - 1]);
-      this->prev_input_block = input.chunks[simd8x64<uint8_t>::NUM_CHUNKS - 1];
+      this->check_non_ascii_input(input);
       return false;
     }
   }
@@ -54208,9 +55734,29 @@ bool generic_validate_utf8(const uint8_t *input, size_t length) {
   buf_block_reader<64> reader(input, length);
   size_t next_check = 1024;
   while (reader.has_full_block()) {
-    simd::simd8x64<uint8_t> in(reader.full_block());
-    if (!c.check_next_input(in) &&
-        simdutf_unlikely(reader.block_index() >= next_check)) {
+    if (is_ascii(simd::simd8x64<uint8_t>(reader.full_block()))) {
+      c.check_ascii_input();
+      reader.advance();
+      while (reader.has_full_block()) {
+        if (!is_ascii(simd::simd8x64<uint8_t>(reader.full_block()))) {
+          goto non_ascii;
+        }
+        reader.advance();
+        while (reader.block_index() + 128 < length) {
+          simd::simd8x64<uint8_t> pair(reader.full_block());
+          pair |= simd::simd8x64<uint8_t>(reader.full_block() + 64);
+          if (!is_ascii(pair)) {
+            break;
+          }
+          reader.advance();
+          reader.advance();
+        }
+      }
+      break;
+    }
+  non_ascii:
+    c.check_non_ascii_input(simd::simd8x64<uint8_t>(reader.full_block()));
+    if (simdutf_unlikely(reader.block_index() >= next_check)) {
       if (c.errors()) {
         return false;
       }
@@ -54442,6 +55988,38 @@ namespace {
 namespace utf8_to_utf16 {
 using namespace simd;
 
+// In valid UTF-8, a 3-byte or 4-byte character has two adjacent continuation
+// bytes unless it starts at byte 62 (a lead at byte 63 is left for the next
+// block). Invalid input is caught by the validation as usual.
+simdutf_really_inline bool
+is_1_2_byte_utf8_block(const char *in, uint64_t utf8_continuation_mask) {
+  return (utf8_continuation_mask & (utf8_continuation_mask >> 1)) == 0 &&
+         uint8_t(in[62]) < 0xe0;
+}
+
+// Converts a block with only 1-byte and 2-byte characters, 16 bytes at a
+// time. Each chunk can write up to 8 code units past its output. A lead byte
+// at position 63 is left for the next block, so blocks still start on a code
+// point.
+template <endianness endian>
+simdutf_really_inline size_t convert_1_2_byte_utf8_block_to_utf16(
+    const char *in, uint64_t utf8_leading_mask, char16_t *&utf16_output) {
+  size_t consumed = 64;
+  if (uint8_t(in[63]) >= 0xc0) {
+    utf8_leading_mask &= ~(uint64_t(1) << 63);
+    consumed = 63;
+  }
+  utf16_output += convert_1_2_byte_utf8_to_utf16_16<endian>(
+      in, uint16_t(utf8_leading_mask), utf16_output);
+  utf16_output += convert_1_2_byte_utf8_to_utf16_16<endian>(
+      in + 16, uint16_t(utf8_leading_mask >> 16), utf16_output);
+  utf16_output += convert_1_2_byte_utf8_to_utf16_16<endian>(
+      in + 32, uint16_t(utf8_leading_mask >> 32), utf16_output);
+  utf16_output += convert_1_2_byte_utf8_to_utf16_16<endian>(
+      in + 48, uint16_t(utf8_leading_mask >> 48), utf16_output);
+  return consumed;
+}
+
 simdutf_really_inline simd8<uint8_t>
 check_special_cases(const simd8<uint8_t> input, const simd8<uint8_t> prev1) {
   // Bit 0 = Too Short (lead byte/ASCII followed by lead byte/ASCII)
@@ -54651,6 +56229,11 @@ struct validating_transcoder {
           return 0; // error
         }
         uint64_t utf8_leading_mask = ~utf8_continuation_mask;
+        if (is_1_2_byte_utf8_block(in + pos, utf8_continuation_mask)) {
+          pos += convert_1_2_byte_utf8_block_to_utf16<endian>(
+              in + pos, utf8_leading_mask, utf16_output);
+          continue;
+        }
         uint64_t utf8_end_of_code_point_mask = utf8_leading_mask >> 1;
         // We process in blocks of up to 12 bytes except possibly
         // for fast paths which may process up to 16 bytes. For the
@@ -54756,6 +56339,11 @@ struct validating_transcoder {
           return res;
         }
         uint64_t utf8_leading_mask = ~utf8_continuation_mask;
+        if (is_1_2_byte_utf8_block(in + pos, utf8_continuation_mask)) {
+          pos += convert_1_2_byte_utf8_block_to_utf16<endian>(
+              in + pos, utf8_leading_mask, utf16_output);
+          continue;
+        }
         uint64_t utf8_end_of_code_point_mask = utf8_leading_mask >> 1;
         // We process in blocks of up to 12 bytes except possibly
         // for fast paths which may process up to 16 bytes. For the
@@ -54830,6 +56418,9 @@ simdutf_warn_unused size_t convert_valid(const char *input, size_t size,
   // generic directory.
   size_t pos = 0;
   char16_t *start{utf16_output};
+  // After a 1-byte/2-byte block, convert_1_2_byte_utf8_block_to_utf16 writes
+  // at most 5 code units past its output (the last 8 bytes hold at least 3
+  // leading bytes), and 16 valid bytes always give at least 6 code units.
   const size_t safety_margin = 16; // to avoid overruns!
   while (pos + 64 + safety_margin <= size) {
     // this loop could be unrolled further. For example, we could process the
@@ -54847,6 +56438,11 @@ simdutf_warn_unused size_t convert_valid(const char *input, size_t size,
       // -65 is 0b10111111 in two-complement's, so largest possible continuation
       // byte
       uint64_t utf8_leading_mask = ~utf8_continuation_mask;
+      if (is_1_2_byte_utf8_block(input + pos, utf8_continuation_mask)) {
+        pos += convert_1_2_byte_utf8_block_to_utf16<endian>(
+            input + pos, utf8_leading_mask, utf16_output);
+        continue;
+      }
       // The *start* of code points is not so useful, rather, we want the *end*
       // of code points.
       uint64_t utf8_end_of_code_point_mask = utf8_leading_mask >> 1;
@@ -55619,6 +57215,13 @@ count_code_points_bytemask(const char *in, size_t size) {
     }
   }
 
+  for (; pos + N <= size; pos += N) {
+    const auto input =
+        simd8<int8_t>::load(reinterpret_cast<const int8_t *>(in + pos));
+    local -= vector_u8(input > int8_t(-65));
+    iterations += 1;
+  }
+
   if (iterations > 0) {
     count += local.sum_bytes();
   }
@@ -56066,10 +57669,9 @@ const result validate_utf16_with_errors(const char16_t *input, size_t size) {
 }
 
 template <endianness big_endian>
-const result validate_utf16_as_ascii_with_errors(const char16_t *input,
-                                                 size_t size) {
+bool validate_utf16_as_ascii(const char16_t *input, size_t size) {
   if (simdutf_unlikely(size == 0)) {
-    return result(error_code::SUCCESS, 0);
+    return true;
   }
   size_t pos = 0;
   for (; pos < size / 32 * 32; pos += 32) {
@@ -56080,22 +57682,12 @@ const result validate_utf16_as_ascii_with_errors(const char16_t *input,
     }
     uint64_t matches = input_vec.lteq(uint16_t(0x7f));
     if (~matches) {
-      // Found a match, return the first one
-      int index = trailing_zeroes(~matches) / 2;
-      return result(error_code::TOO_LARGE, pos + index);
+      return false;
     }
   }
 
   // Scalar tail
-  while (pos < size) {
-
-    char16_t v = scalar::utf16::swap_if_needed<big_endian>(input[pos]);
-    if (v > 0x7F) {
-      return result(error_code::TOO_LARGE, pos);
-    }
-    pos++;
-  }
-  return result(error_code::SUCCESS, size);
+  return scalar::utf16::validate_as_ascii<big_endian>(input + pos, size - pos);
 }
 
 } // namespace utf16
@@ -56525,6 +58117,29 @@ simdutf_really_inline bool validate(const char32_t *input, size_t size) {
 
   constexpr size_t N = vector_u32::ELEMENTS;
 
+  auto has_error = [&]() {
+    const auto too_large = currentmax > standardmax;
+    const auto surrogate = currentoffsetmax > standardoffsetmax;
+    return (too_large | surrogate).any();
+  };
+
+  while (end - input >= 256) {
+    for (size_t i = 0; i < 256; i += N) {
+      auto in = vector_u32(input + i);
+      if constexpr (!match_system(endianness::BIG)) {
+        in.swap_bytes();
+      }
+      currentmax = max(currentmax, in);
+      currentoffsetmax = max(currentoffsetmax, in + offset);
+    }
+    input += 256;
+    if (has_error()) {
+      return false;
+    }
+    currentmax = vector_u32::zero();
+    currentoffsetmax = vector_u32::zero();
+  }
+
   while (input + N < end) {
     auto in = vector_u32(input);
     if constexpr (!match_system(endianness::BIG)) {
@@ -56536,13 +58151,7 @@ simdutf_really_inline bool validate(const char32_t *input, size_t size) {
     input += N;
   }
 
-  const auto too_large = currentmax > standardmax;
-  if (too_large.any()) {
-    return false;
-  }
-
-  const auto surrogate = currentoffsetmax > standardoffsetmax;
-  if (surrogate.any()) {
+  if (has_error()) {
     return false;
   }
 
@@ -56558,18 +58167,61 @@ simdutf_really_inline result validate_with_errors(const char32_t *input,
     return result(error_code::SUCCESS, 0);
   }
 
+  using vector_u32 = simd32<uint32_t>;
+  constexpr size_t N = vector_u32::ELEMENTS;
+
+  if (size <= N) {
+    return scalar::utf32::validate_with_errors(input, size);
+  }
+
   const char32_t *start = input;
   const char32_t *end = input + size;
-
-  using vector_u32 = simd32<uint32_t>;
 
   const auto standardmax = vector_u32::splat(0x10ffff + 1);
   const auto surrogate_mask = vector_u32::splat(0xfffff800);
   const auto surrogate_byte = vector_u32::splat(0x0000d800);
 
-  constexpr size_t N = vector_u32::ELEMENTS;
+  const auto offset = vector_u32::splat(0xffff2000);
+  const auto standardoffsetmax = vector_u32::splat(0xfffff7ff);
+  const auto standardmax_inclusive = vector_u32::splat(0x10ffff);
 
-  while (input + N < end) {
+  // An error in the first vector must not load the next three.
+  {
+    auto in = vector_u32(input);
+    if constexpr (!match_system(endianness::BIG)) {
+      in.swap_bytes();
+    }
+
+    const auto too_large = in >= standardmax;
+    const auto surrogate = (in & surrogate_mask) == surrogate_byte;
+    if (simdutf_unlikely((too_large | surrogate).any())) {
+      return scalar::utf32::validate_with_errors(input, end - input);
+    }
+    input += N;
+  }
+
+  // Compare the count first. Forming input + 4 * N on a shorter buffer
+  // steps past the one-past-the-end pointer.
+  while (static_cast<size_t>(end - input) > 4 * N) {
+    const auto in0 = vector_u32(input);
+    const auto in1 = vector_u32(input + N);
+    const auto in2 = vector_u32(input + 2 * N);
+    const auto in3 = vector_u32(input + 3 * N);
+
+    const auto currentmax = max(max(in0, in1), max(in2, in3));
+    const auto currentoffsetmax =
+        max(max(in0 + offset, in1 + offset), max(in2 + offset, in3 + offset));
+
+    const auto bad = (currentmax > standardmax_inclusive) |
+                     (currentoffsetmax > standardoffsetmax);
+    if (simdutf_unlikely(bad.any())) {
+      break;
+    }
+
+    input += 4 * N;
+  }
+
+  while (static_cast<size_t>(end - input) > N) {
     auto in = vector_u32(input);
     if constexpr (!match_system(endianness::BIG)) {
       in.swap_bytes();
@@ -56715,6 +58367,8 @@ compress_decode_base64(char *dst, const chartype *src, size_t srclen,
           b.to_base64_mask<base64_url, ignore_garbage, default_or_url>(&error);
       if (!ignore_garbage && error) {
         const size_t error_offset = trailing_zeroes(error);
+        dst += scalar::base64::decode_quanta_before_error(
+            dst, buffer, bufferptr, src, src + error_offset, to_base64);
         return {error_code::INVALID_BASE64_CHARACTER,
                 size_t(src - srcinit + error_offset), size_t(dst - dstinit)};
       }
@@ -56787,6 +58441,8 @@ compress_decode_base64(char *dst, const chartype *src, size_t srclen,
       *bufferptr = char(val);
       if (!ignore_garbage &&
           (!scalar::base64::is_eight_byte(*src) || val > 64)) {
+        dst += scalar::base64::decode_quanta_before_error(
+            dst, buffer, bufferptr, src, src, to_base64);
         return {error_code::INVALID_BASE64_CHARACTER, size_t(src - srcinit),
                 size_t(dst - dstinit)};
       }
@@ -56903,37 +58559,36 @@ namespace westmere {
 namespace {
 namespace util {
 
-simdutf_really_inline const char *find(const char *start, const char *end,
-                                       char character) noexcept {
-  // Handle empty or invalid range
-  if (start >= end)
-    return end;
-  // Align the start pointer to 64 bytes
-  uintptr_t misalignment = reinterpret_cast<uintptr_t>(start) % 64;
-  if (misalignment != 0) {
-    size_t adjustment = 64 - misalignment;
-    if (size_t(end - start) < adjustment) {
-      adjustment = end - start;
-    }
-    for (size_t i = 0; i < adjustment; i++) {
-      if (start[i] == character) {
-        return start + i;
-      }
-    }
-    start += adjustment;
+// Fewer characters than a vector holds, but at least one: 8 bytes at a time,
+// then one by one.
+template <typename char_type>
+simdutf_really_inline const char_type *
+find_short(const char_type *start, const char_type *end,
+           char_type character) noexcept {
+  if (*start == character) {
+    return start;
   }
-
-  // Main loop for 64-byte aligned data
-  for (; size_t(end - start) >= 64; start += 64) {
-    simd8x64<uint8_t> input(reinterpret_cast<const uint8_t *>(start));
-    uint64_t matches = input.eq(uint8_t(character));
-    if (matches != 0) {
-      // Found a match, return the first one
-      int index = trailing_zeroes(matches);
-      return start + index;
+  constexpr size_t step = sizeof(uint64_t) / sizeof(char_type);
+  constexpr uint64_t ones =
+      sizeof(char_type) == 1 ? 0x0101010101010101 : 0x0001000100010001;
+  constexpr uint64_t highs = ones << (8 * sizeof(char_type) - 1);
+  const uint64_t needle = ones * (sizeof(char_type) == 1 ? uint8_t(character)
+                                                         : uint16_t(character));
+  for (; size_t(end - start) >= step; start += step) {
+    uint64_t word;
+    std::memcpy(&word, start, sizeof(word));
+    word ^= needle;
+    // Non-zero if and only if a character of word is zero. The lowest bit set
+    // is then in the first such character, in little-endian order.
+    const uint64_t zeros = (word - ones) & ~word & highs;
+    if (zeros != 0) {
+#if SIMDUTF_IS_BIG_ENDIAN
+      break; // the loop below locates it
+#else
+      return start + size_t(trailing_zeroes(zeros)) / (8 * sizeof(char_type));
+#endif
     }
   }
-  // Handle remaining bytes with scalar loop
   for (; start < end; ++start) {
     if (*start == character) {
       return start;
@@ -56942,43 +58597,124 @@ simdutf_really_inline const char *find(const char *start, const char *end,
   return end;
 }
 
-simdutf_really_inline const char16_t *
-find(const char16_t *start, const char16_t *end, char16_t character) noexcept {
+template <typename unsigned_type, typename vector, typename char_type>
+simdutf_really_inline auto
+find_matches(const char_type *ptr,
+             const vector needle) noexcept -> decltype(needle == needle) {
+  return vector::load(reinterpret_cast<const unsigned_type *>(ptr)) == needle;
+}
+
+// vector is simd8<uint8_t> for char and simd16<uint16_t> for char16_t.
+template <typename vector, typename unsigned_type, typename char_type>
+simdutf_really_inline const char_type *find_impl(const char_type *start,
+                                                 const char_type *end,
+                                                 char_type character) noexcept {
   // Handle empty or invalid range
-  if (start >= end)
+  if (start >= end) {
     return end;
-  // Align the start pointer to 64 bytes if misalignment is even
-  uintptr_t misalignment = reinterpret_cast<uintptr_t>(start) % 64;
-  if (misalignment != 0 && misalignment % 2 == 0) {
-    size_t adjustment = (64 - misalignment) / sizeof(char16_t);
-    if (size_t(end - start) < adjustment) {
-      adjustment = end - start;
+  }
+  constexpr size_t step = sizeof(vector) / sizeof(char_type);
+  // to_bitmask() has one bit per byte
+  constexpr int bits = int(sizeof(char_type));
+  if (size_t(end - start) < step) {
+    return find_short(start, end, character);
+  }
+  const vector needle = vector::splat(unsigned_type(character));
+
+  // Unless start is aligned: one unaligned vector, then continue from the next
+  // vector boundary. The two may overlap. (A char16_t pointer at an odd address
+  // stays unaligned.)
+  uint64_t mask;
+  const size_t misalignment =
+      reinterpret_cast<uintptr_t>(start) % sizeof(vector);
+  if (misalignment != 0) {
+    mask = find_matches<unsigned_type>(start, needle).to_bitmask();
+    if (mask != 0) {
+      return start + trailing_zeroes(mask) / bits;
     }
-    for (size_t i = 0; i < adjustment; i++) {
-      if (start[i] == character) {
-        return start + i;
-      }
-    }
-    start += adjustment;
+    start += step - misalignment / sizeof(char_type);
   }
 
-  // Main loop for 64-byte aligned data
-  for (; size_t(end - start) >= 32; start += 32) {
-    simd16x32<uint16_t> input(reinterpret_cast<const uint16_t *>(start));
-    uint64_t matches = input.eq(uint16_t(character));
-    if (matches != 0) {
-      // Found a match, return the first one
-      int index = trailing_zeroes(matches) / 2;
-      return start + index;
+  // One test for four vectors. A match is located from the masks, with no
+  // second branch: a delimiter that moves between halves is unpredictable.
+  // Each to_bitmask() is one bit per byte. 16-byte masks all fit in one
+  // word; 32-byte masks fit as a pair.
+  static_assert(sizeof(vector) == 16 || sizeof(vector) == 32,
+                "find packs at most two vector masks into a 64-bit word");
+  // With 32-byte vectors the loop below covers 128 bytes. A packed test of
+  // the first 64 bytes returns a match there after two vectors. Both halves
+  // share that one test. With 16-byte vectors the loop already covers 64
+  // bytes, so the test is compiled out.
+  if constexpr (sizeof(vector) == 32) {
+    if (size_t(end - start) >= 4 * step) {
+      const auto m0 = find_matches<unsigned_type>(start, needle);
+      const auto m1 = find_matches<unsigned_type>(start + step, needle);
+      mask = uint64_t(m0.to_bitmask()) |
+             (uint64_t(m1.to_bitmask()) << sizeof(vector));
+      if (mask != 0) {
+        return start + trailing_zeroes(mask) / bits;
+      }
+      start += 2 * step;
     }
   }
-  // Handle remaining elements with scalar loop
-  for (; start < end; ++start) {
-    if (*start == character) {
-      return start;
+  for (; size_t(end - start) >= 4 * step; start += 4 * step) {
+    const auto m0 = find_matches<unsigned_type>(start, needle);
+    const auto m1 = find_matches<unsigned_type>(start + step, needle);
+    const auto m2 = find_matches<unsigned_type>(start + 2 * step, needle);
+    const auto m3 = find_matches<unsigned_type>(start + 3 * step, needle);
+    if (((m0 | m1) | (m2 | m3)).to_bitmask() != 0) {
+      if constexpr (sizeof(vector) == 16) {
+        mask = uint64_t(m0.to_bitmask()) | (uint64_t(m1.to_bitmask()) << 16) |
+               (uint64_t(m2.to_bitmask()) << 32) |
+               (uint64_t(m3.to_bitmask()) << 48);
+      } else {
+        const uint64_t low = uint64_t(m0.to_bitmask()) |
+                             (uint64_t(m1.to_bitmask()) << sizeof(vector));
+        const uint64_t high = uint64_t(m2.to_bitmask()) |
+                              (uint64_t(m3.to_bitmask()) << sizeof(vector));
+        const uint64_t pick_high = uint64_t(0) - uint64_t(low == 0);
+        mask = low | (high & pick_high);
+        start += (2 * step) & size_t(pick_high);
+      }
+      return start + trailing_zeroes(mask) / bits;
+    }
+  }
+  // Two vectors, one test. Separate tests mispredict on a 64-byte record
+  // whose single match moves between the two 32-byte halves.
+  for (; size_t(end - start) >= 2 * step; start += 2 * step) {
+    const auto m0 = find_matches<unsigned_type>(start, needle);
+    const auto m1 = find_matches<unsigned_type>(start + step, needle);
+    mask = uint64_t(m0.to_bitmask()) |
+           (uint64_t(m1.to_bitmask()) << sizeof(vector));
+    if (mask != 0) {
+      return start + trailing_zeroes(mask) / bits;
+    }
+  }
+  for (; size_t(end - start) >= step; start += step) {
+    mask = find_matches<unsigned_type>(start, needle).to_bitmask();
+    if (mask != 0) {
+      return start + trailing_zeroes(mask) / bits;
+    }
+  }
+  // The last vector ends at end, and overlaps what we have already searched.
+  if (start < end) {
+    start = end - step;
+    mask = find_matches<unsigned_type>(start, needle).to_bitmask();
+    if (mask != 0) {
+      return start + trailing_zeroes(mask) / bits;
     }
   }
   return end;
+}
+
+simdutf_really_inline const char *find(const char *start, const char *end,
+                                       char character) noexcept {
+  return find_impl<simd8<uint8_t>, uint8_t>(start, end, character);
+}
+
+simdutf_really_inline const char16_t *
+find(const char16_t *start, const char16_t *end, char16_t character) noexcept {
+  return find_impl<simd16<uint16_t>, uint16_t>(start, end, character);
 }
 
 } // namespace util
@@ -57571,17 +59307,13 @@ simdutf_warn_unused result implementation::validate_ascii_with_errors(
 simdutf_warn_unused bool
 implementation::validate_utf16le_as_ascii(const char16_t *buf,
                                           size_t len) const noexcept {
-  return westmere::utf16::validate_utf16_as_ascii_with_errors<
-             endianness::LITTLE>(buf, len)
-             .error == SUCCESS;
+  return westmere::utf16::validate_utf16_as_ascii<endianness::LITTLE>(buf, len);
 }
 
 simdutf_warn_unused bool
 implementation::validate_utf16be_as_ascii(const char16_t *buf,
                                           size_t len) const noexcept {
-  return westmere::utf16::validate_utf16_as_ascii_with_errors<endianness::BIG>(
-             buf, len)
-             .error == SUCCESS;
+  return westmere::utf16::validate_utf16_as_ascii<endianness::BIG>(buf, len);
 }
 #endif // SIMDUTF_FEATURE_UTF16 && SIMDUTF_FEATURE_ASCII
 
@@ -58436,7 +60168,7 @@ utf8_length_from_latin1_unsplit(const char *input, size_t len) noexcept {
   const uint8_t *str = reinterpret_cast<const uint8_t *>(input);
   size_t answer = len / sizeof(__m128i) * sizeof(__m128i);
   size_t i = 0;
-  if (answer >= 2048) { // long strings optimization
+  if (answer >= 256) { // long strings optimization
     __m128i two_64bits = _mm_setzero_si128();
     while (i + sizeof(__m128i) <= len) {
       __m128i runner = _mm_setzero_si128();
@@ -58565,6 +60297,37 @@ simdutf_warn_unused size_t implementation::utf16_length_from_utf32(
   const __m128i v_ffff0000 = _mm_set1_epi32((uint32_t)0xffff0000);
   size_t pos = 0;
   size_t count = 0;
+  while (pos + 16 <= length) {
+    const size_t max_chunk = size_t(1) << 28;
+    size_t chunk = (length - pos) & ~size_t(15);
+    if (chunk > max_chunk) {
+      chunk = max_chunk;
+    }
+    const size_t chunk_end = pos + chunk;
+    __m128i acc1 = v_00000000;
+    __m128i acc2 = v_00000000;
+    __m128i acc3 = v_00000000;
+    __m128i acc4 = v_00000000;
+    for (; pos < chunk_end; pos += 16) {
+      const __m128i in0 = _mm_loadu_si128((const __m128i *)(input + pos));
+      const __m128i in1 = _mm_loadu_si128((const __m128i *)(input + pos + 4));
+      const __m128i in2 = _mm_loadu_si128((const __m128i *)(input + pos + 8));
+      const __m128i in3 = _mm_loadu_si128((const __m128i *)(input + pos + 12));
+      acc1 = _mm_sub_epi32(
+          acc1, _mm_cmpgt_epi32(_mm_srli_epi32(in0, 16), v_00000000));
+      acc2 = _mm_sub_epi32(
+          acc2, _mm_cmpgt_epi32(_mm_srli_epi32(in1, 16), v_00000000));
+      acc3 = _mm_sub_epi32(
+          acc3, _mm_cmpgt_epi32(_mm_srli_epi32(in2, 16), v_00000000));
+      acc4 = _mm_sub_epi32(
+          acc4, _mm_cmpgt_epi32(_mm_srli_epi32(in3, 16), v_00000000));
+    }
+    __m128i acc =
+        _mm_add_epi32(_mm_add_epi32(acc1, acc2), _mm_add_epi32(acc3, acc4));
+    acc = _mm_add_epi32(acc, _mm_shuffle_epi32(acc, 0x4e));
+    acc = _mm_add_epi32(acc, _mm_shuffle_epi32(acc, 0xb1));
+    count += chunk + uint32_t(_mm_cvtsi128_si32(acc));
+  }
   for (; pos + 4 <= length; pos += 4) {
     __m128i in = _mm_loadu_si128((__m128i *)(input + pos));
     const __m128i surrogate_bytemask =
@@ -58582,7 +60345,7 @@ simdutf_warn_unused size_t implementation::utf16_length_from_utf32(
 #if SIMDUTF_FEATURE_UTF8 && SIMDUTF_FEATURE_UTF32
 simdutf_really_inline size_t
 utf32_length_from_utf8_unsplit(const char *input, size_t length) noexcept {
-  return utf8::count_code_points(input, length);
+  return utf8::count_code_points_bytemask(input, length);
 }
 
 simdutf_warn_unused size_t implementation::utf32_length_from_utf8(
@@ -59221,6 +60984,40 @@ lasx_convert_latin1_to_utf32(const char *buf, size_t len,
 
 #if SIMDUTF_FEATURE_UTF8 && SIMDUTF_FEATURE_UTF16
 /* begin file src/lasx/lasx_convert_utf8_to_utf16.cpp */
+// depends on "tables/utf8_to_latin1_tables.h"
+template <endianness big_endian>
+simdutf_really_inline size_t convert_1_2_byte_utf8_to_utf16_16(
+    const char *input, uint16_t leading_mask, char16_t *utf16_output) {
+  const __m128i in = __lsx_vld(reinterpret_cast<const uint8_t *>(input), 0);
+  const __m128i next = __lsx_vld(reinterpret_cast<const uint8_t *>(input), 1);
+  const __m128i is_lead = __lsx_vsle_bu(__lsx_vldi(0xc0), in);
+  const __m128i combined =
+      __lsx_vbitsel_v(__lsx_vslli_b(in, 6), next, __lsx_vldi(0x3f));
+  const __m128i low = __lsx_vbitsel_v(in, combined, is_lead);
+  const __m128i high =
+      __lsx_vand_v(__lsx_vsrli_b(in, 2), __lsx_vand_v(is_lead, __lsx_vldi(7)));
+  const uint8_t lo = uint8_t(leading_mask);
+  const uint8_t hi = uint8_t(leading_mask >> 8);
+  __m128i shuffle =
+      __lsx_vinsgr2vr_d(__lsx_vldi(0), tables::utf8_to_latin1::pack_8[lo], 0);
+  shuffle = __lsx_vinsgr2vr_d(
+      shuffle, tables::utf8_to_latin1::pack_8[hi] + 0x0808080808080808, 1);
+  const __m128i low_packed = __lsx_vshuf_b(__lsx_vldi(0), low, shuffle);
+  const __m128i high_packed = __lsx_vshuf_b(__lsx_vldi(0), high, shuffle);
+  __m128i first, second;
+  if constexpr (match_system(big_endian)) {
+    first = __lsx_vilvl_b(high_packed, low_packed);
+    second = __lsx_vilvh_b(high_packed, low_packed);
+  } else {
+    first = __lsx_vilvl_b(low_packed, high_packed);
+    second = __lsx_vilvh_b(low_packed, high_packed);
+  }
+  const size_t lo_count = count_ones(lo);
+  __lsx_vst(first, reinterpret_cast<uint8_t *>(utf16_output), 0);
+  __lsx_vst(second, reinterpret_cast<uint8_t *>(utf16_output + lo_count), 0);
+  return lo_count + count_ones(hi);
+}
+
 // Convert up to 16 bytes from utf8 to utf16 using a mask indicating the
 // end of the code points. Only the least significant 12 bits of the mask
 // are accessed.
@@ -62180,10 +63977,13 @@ compress_decode_base64(char *dst, const chartype *src, size_t srclen,
           to_base64_mask<base64_url, default_or_url>(&b, &error);
       if (error && !ignore_garbage) {
         src -= 64;
+        const chartype *const block = src;
         while (src < srcend && scalar::base64::is_eight_byte(*src) &&
                to_base64[uint8_t(*src)] <= 64) {
           src++;
         }
+        dst += scalar::base64::decode_quanta_before_error(
+            dst, buffer, bufferptr, block, src, to_base64);
         return {error_code::INVALID_BASE64_CHARACTER, size_t(src - srcinit),
                 size_t(dst - dstinit)};
       }
@@ -62259,6 +64059,8 @@ compress_decode_base64(char *dst, const chartype *src, size_t srclen,
       *bufferptr = char(val);
       if ((!scalar::base64::is_eight_byte(*src) || val > 64) &&
           !ignore_garbage) {
+        dst += scalar::base64::decode_quanta_before_error(
+            dst, buffer, bufferptr, src, src, to_base64);
         return {error_code::INVALID_BASE64_CHARACTER, size_t(src - srcinit),
                 size_t(dst - dstinit)};
       }
@@ -62721,30 +64523,39 @@ struct utf8_checker {
     this->error |= this->prev_incomplete;
   }
 
+  simdutf_really_inline void check_ascii_input() {
+    this->error |= this->prev_incomplete;
+  }
+
+  simdutf_really_inline void
+  check_non_ascii_input(const simd8x64<uint8_t> &input) {
+    // you might think that a for-loop would work, but under Visual Studio, it
+    // is not good enough.
+    static_assert((simd8x64<uint8_t>::NUM_CHUNKS == 2) ||
+                      (simd8x64<uint8_t>::NUM_CHUNKS == 4),
+                  "We support either two or four chunks per 64-byte block.");
+    if constexpr (simd8x64<uint8_t>::NUM_CHUNKS == 2) {
+      this->check_utf8_bytes(input.chunks[0], this->prev_input_block);
+      this->check_utf8_bytes(input.chunks[1], input.chunks[0]);
+    } else if constexpr (simd8x64<uint8_t>::NUM_CHUNKS == 4) {
+      this->check_utf8_bytes(input.chunks[0], this->prev_input_block);
+      this->check_utf8_bytes(input.chunks[1], input.chunks[0]);
+      this->check_utf8_bytes(input.chunks[2], input.chunks[1]);
+      this->check_utf8_bytes(input.chunks[3], input.chunks[2]);
+    }
+    this->prev_incomplete =
+        is_incomplete(input.chunks[simd8x64<uint8_t>::NUM_CHUNKS - 1]);
+    this->prev_input_block = input.chunks[simd8x64<uint8_t>::NUM_CHUNKS - 1];
+  }
+
   // Returns true if the whole 64-byte block was ASCII (like the icelake
   // checker). Callers that only validate can ignore the return value.
   simdutf_really_inline bool check_next_input(const simd8x64<uint8_t> &input) {
     if (simdutf_likely(is_ascii(input))) {
-      this->error |= this->prev_incomplete;
+      this->check_ascii_input();
       return true;
     } else {
-      // you might think that a for-loop would work, but under Visual Studio, it
-      // is not good enough.
-      static_assert((simd8x64<uint8_t>::NUM_CHUNKS == 2) ||
-                        (simd8x64<uint8_t>::NUM_CHUNKS == 4),
-                    "We support either two or four chunks per 64-byte block.");
-      if constexpr (simd8x64<uint8_t>::NUM_CHUNKS == 2) {
-        this->check_utf8_bytes(input.chunks[0], this->prev_input_block);
-        this->check_utf8_bytes(input.chunks[1], input.chunks[0]);
-      } else if constexpr (simd8x64<uint8_t>::NUM_CHUNKS == 4) {
-        this->check_utf8_bytes(input.chunks[0], this->prev_input_block);
-        this->check_utf8_bytes(input.chunks[1], input.chunks[0]);
-        this->check_utf8_bytes(input.chunks[2], input.chunks[1]);
-        this->check_utf8_bytes(input.chunks[3], input.chunks[2]);
-      }
-      this->prev_incomplete =
-          is_incomplete(input.chunks[simd8x64<uint8_t>::NUM_CHUNKS - 1]);
-      this->prev_input_block = input.chunks[simd8x64<uint8_t>::NUM_CHUNKS - 1];
+      this->check_non_ascii_input(input);
       return false;
     }
   }
@@ -62891,9 +64702,29 @@ bool generic_validate_utf8(const uint8_t *input, size_t length) {
   buf_block_reader<64> reader(input, length);
   size_t next_check = 1024;
   while (reader.has_full_block()) {
-    simd::simd8x64<uint8_t> in(reader.full_block());
-    if (!c.check_next_input(in) &&
-        simdutf_unlikely(reader.block_index() >= next_check)) {
+    if (is_ascii(simd::simd8x64<uint8_t>(reader.full_block()))) {
+      c.check_ascii_input();
+      reader.advance();
+      while (reader.has_full_block()) {
+        if (!is_ascii(simd::simd8x64<uint8_t>(reader.full_block()))) {
+          goto non_ascii;
+        }
+        reader.advance();
+        while (reader.block_index() + 128 < length) {
+          simd::simd8x64<uint8_t> pair(reader.full_block());
+          pair |= simd::simd8x64<uint8_t>(reader.full_block() + 64);
+          if (!is_ascii(pair)) {
+            break;
+          }
+          reader.advance();
+          reader.advance();
+        }
+      }
+      break;
+    }
+  non_ascii:
+    c.check_non_ascii_input(simd::simd8x64<uint8_t>(reader.full_block()));
+    if (simdutf_unlikely(reader.block_index() >= next_check)) {
       if (c.errors()) {
         return false;
       }
@@ -63520,6 +65351,38 @@ namespace {
 namespace utf8_to_utf16 {
 using namespace simd;
 
+// In valid UTF-8, a 3-byte or 4-byte character has two adjacent continuation
+// bytes unless it starts at byte 62 (a lead at byte 63 is left for the next
+// block). Invalid input is caught by the validation as usual.
+simdutf_really_inline bool
+is_1_2_byte_utf8_block(const char *in, uint64_t utf8_continuation_mask) {
+  return (utf8_continuation_mask & (utf8_continuation_mask >> 1)) == 0 &&
+         uint8_t(in[62]) < 0xe0;
+}
+
+// Converts a block with only 1-byte and 2-byte characters, 16 bytes at a
+// time. Each chunk can write up to 8 code units past its output. A lead byte
+// at position 63 is left for the next block, so blocks still start on a code
+// point.
+template <endianness endian>
+simdutf_really_inline size_t convert_1_2_byte_utf8_block_to_utf16(
+    const char *in, uint64_t utf8_leading_mask, char16_t *&utf16_output) {
+  size_t consumed = 64;
+  if (uint8_t(in[63]) >= 0xc0) {
+    utf8_leading_mask &= ~(uint64_t(1) << 63);
+    consumed = 63;
+  }
+  utf16_output += convert_1_2_byte_utf8_to_utf16_16<endian>(
+      in, uint16_t(utf8_leading_mask), utf16_output);
+  utf16_output += convert_1_2_byte_utf8_to_utf16_16<endian>(
+      in + 16, uint16_t(utf8_leading_mask >> 16), utf16_output);
+  utf16_output += convert_1_2_byte_utf8_to_utf16_16<endian>(
+      in + 32, uint16_t(utf8_leading_mask >> 32), utf16_output);
+  utf16_output += convert_1_2_byte_utf8_to_utf16_16<endian>(
+      in + 48, uint16_t(utf8_leading_mask >> 48), utf16_output);
+  return consumed;
+}
+
 simdutf_really_inline simd8<uint8_t>
 check_special_cases(const simd8<uint8_t> input, const simd8<uint8_t> prev1) {
   // Bit 0 = Too Short (lead byte/ASCII followed by lead byte/ASCII)
@@ -63729,6 +65592,11 @@ struct validating_transcoder {
           return 0; // error
         }
         uint64_t utf8_leading_mask = ~utf8_continuation_mask;
+        if (is_1_2_byte_utf8_block(in + pos, utf8_continuation_mask)) {
+          pos += convert_1_2_byte_utf8_block_to_utf16<endian>(
+              in + pos, utf8_leading_mask, utf16_output);
+          continue;
+        }
         uint64_t utf8_end_of_code_point_mask = utf8_leading_mask >> 1;
         // We process in blocks of up to 12 bytes except possibly
         // for fast paths which may process up to 16 bytes. For the
@@ -63834,6 +65702,11 @@ struct validating_transcoder {
           return res;
         }
         uint64_t utf8_leading_mask = ~utf8_continuation_mask;
+        if (is_1_2_byte_utf8_block(in + pos, utf8_continuation_mask)) {
+          pos += convert_1_2_byte_utf8_block_to_utf16<endian>(
+              in + pos, utf8_leading_mask, utf16_output);
+          continue;
+        }
         uint64_t utf8_end_of_code_point_mask = utf8_leading_mask >> 1;
         // We process in blocks of up to 12 bytes except possibly
         // for fast paths which may process up to 16 bytes. For the
@@ -63908,6 +65781,9 @@ simdutf_warn_unused size_t convert_valid(const char *input, size_t size,
   // generic directory.
   size_t pos = 0;
   char16_t *start{utf16_output};
+  // After a 1-byte/2-byte block, convert_1_2_byte_utf8_block_to_utf16 writes
+  // at most 5 code units past its output (the last 8 bytes hold at least 3
+  // leading bytes), and 16 valid bytes always give at least 6 code units.
   const size_t safety_margin = 16; // to avoid overruns!
   while (pos + 64 + safety_margin <= size) {
     // this loop could be unrolled further. For example, we could process the
@@ -63925,6 +65801,11 @@ simdutf_warn_unused size_t convert_valid(const char *input, size_t size,
       // -65 is 0b10111111 in two-complement's, so largest possible continuation
       // byte
       uint64_t utf8_leading_mask = ~utf8_continuation_mask;
+      if (is_1_2_byte_utf8_block(input + pos, utf8_continuation_mask)) {
+        pos += convert_1_2_byte_utf8_block_to_utf16<endian>(
+            input + pos, utf8_leading_mask, utf16_output);
+        continue;
+      }
       // The *start* of code points is not so useful, rather, we want the *end*
       // of code points.
       uint64_t utf8_end_of_code_point_mask = utf8_leading_mask >> 1;
@@ -64559,6 +66440,13 @@ count_code_points_bytemask(const char *in, size_t size) {
     }
   }
 
+  for (; pos + N <= size; pos += N) {
+    const auto input =
+        simd8<int8_t>::load(reinterpret_cast<const int8_t *>(in + pos));
+    local -= vector_u8(input > int8_t(-65));
+    iterations += 1;
+  }
+
   if (iterations > 0) {
     count += local.sum_bytes();
   }
@@ -65131,10 +67019,9 @@ const result validate_utf16_with_errors(const char16_t *input, size_t size) {
 }
 
 template <endianness big_endian>
-const result validate_utf16_as_ascii_with_errors(const char16_t *input,
-                                                 size_t size) {
+bool validate_utf16_as_ascii(const char16_t *input, size_t size) {
   if (simdutf_unlikely(size == 0)) {
-    return result(error_code::SUCCESS, 0);
+    return true;
   }
   size_t pos = 0;
   for (; pos < size / 32 * 32; pos += 32) {
@@ -65145,22 +67032,12 @@ const result validate_utf16_as_ascii_with_errors(const char16_t *input,
     }
     uint64_t matches = input_vec.lteq(uint16_t(0x7f));
     if (~matches) {
-      // Found a match, return the first one
-      int index = trailing_zeroes(~matches) / 2;
-      return result(error_code::TOO_LARGE, pos + index);
+      return false;
     }
   }
 
   // Scalar tail
-  while (pos < size) {
-
-    char16_t v = scalar::utf16::swap_if_needed<big_endian>(input[pos]);
-    if (v > 0x7F) {
-      return result(error_code::TOO_LARGE, pos);
-    }
-    pos++;
-  }
-  return result(error_code::SUCCESS, size);
+  return scalar::utf16::validate_as_ascii<big_endian>(input + pos, size - pos);
 }
 
 } // namespace utf16
@@ -65730,17 +67607,13 @@ simdutf_warn_unused result implementation::validate_ascii_with_errors(
 simdutf_warn_unused bool
 implementation::validate_utf16le_as_ascii(const char16_t *buf,
                                           size_t len) const noexcept {
-  return lasx::utf16::validate_utf16_as_ascii_with_errors<endianness::LITTLE>(
-             buf, len)
-             .error == SUCCESS;
+  return lasx::utf16::validate_utf16_as_ascii<endianness::LITTLE>(buf, len);
 }
 
 simdutf_warn_unused bool
 implementation::validate_utf16be_as_ascii(const char16_t *buf,
                                           size_t len) const noexcept {
-  return lasx::utf16::validate_utf16_as_ascii_with_errors<endianness::BIG>(buf,
-                                                                           len)
-             .error == SUCCESS;
+  return lasx::utf16::validate_utf16_as_ascii<endianness::BIG>(buf, len);
 }
 #endif // SIMDUTF_FEATURE_UTF16 && SIMDUTF_FEATURE_ASCII
 #if SIMDUTF_FEATURE_UTF16 || SIMDUTF_FEATURE_DETECT_ENCODING
@@ -67335,6 +69208,40 @@ lsx_convert_latin1_to_utf32(const char *buf, size_t len,
 
 #if SIMDUTF_FEATURE_UTF8 && SIMDUTF_FEATURE_UTF16
 /* begin file src/lsx/lsx_convert_utf8_to_utf16.cpp */
+// depends on "tables/utf8_to_latin1_tables.h"
+template <endianness big_endian>
+simdutf_really_inline size_t convert_1_2_byte_utf8_to_utf16_16(
+    const char *input, uint16_t leading_mask, char16_t *utf16_output) {
+  const __m128i in = __lsx_vld(reinterpret_cast<const uint8_t *>(input), 0);
+  const __m128i next = __lsx_vld(reinterpret_cast<const uint8_t *>(input), 1);
+  const __m128i is_lead = __lsx_vsle_bu(__lsx_vldi(0xc0), in);
+  const __m128i combined =
+      __lsx_vbitsel_v(__lsx_vslli_b(in, 6), next, __lsx_vldi(0x3f));
+  const __m128i low = __lsx_vbitsel_v(in, combined, is_lead);
+  const __m128i high =
+      __lsx_vand_v(__lsx_vsrli_b(in, 2), __lsx_vand_v(is_lead, __lsx_vldi(7)));
+  const uint8_t lo = uint8_t(leading_mask);
+  const uint8_t hi = uint8_t(leading_mask >> 8);
+  __m128i shuffle =
+      __lsx_vinsgr2vr_d(__lsx_vldi(0), tables::utf8_to_latin1::pack_8[lo], 0);
+  shuffle = __lsx_vinsgr2vr_d(
+      shuffle, tables::utf8_to_latin1::pack_8[hi] + 0x0808080808080808, 1);
+  const __m128i low_packed = __lsx_vshuf_b(__lsx_vldi(0), low, shuffle);
+  const __m128i high_packed = __lsx_vshuf_b(__lsx_vldi(0), high, shuffle);
+  __m128i first, second;
+  if constexpr (match_system(big_endian)) {
+    first = __lsx_vilvl_b(high_packed, low_packed);
+    second = __lsx_vilvh_b(high_packed, low_packed);
+  } else {
+    first = __lsx_vilvl_b(low_packed, high_packed);
+    second = __lsx_vilvh_b(low_packed, high_packed);
+  }
+  const size_t lo_count = count_ones(lo);
+  __lsx_vst(first, reinterpret_cast<uint8_t *>(utf16_output), 0);
+  __lsx_vst(second, reinterpret_cast<uint8_t *>(utf16_output + lo_count), 0);
+  return lo_count + count_ones(hi);
+}
+
 // Convert up to 16 bytes from utf8 to utf16 using a mask indicating the
 // end of the code points. Only the least significant 12 bits of the mask
 // are accessed.
@@ -69947,13 +71854,13 @@ compress_decode_base64(char *dst, const char_type *src, size_t srclen,
       if (badcharmask) {
         if (error && !ignore_garbage) {
           src -= 64;
+          const char_type *const block = src;
           while (src < srcend && scalar::base64::is_eight_byte(*src) &&
                  to_base64[uint8_t(*src)] <= 64) {
             src++;
           }
-          if (src < srcend) {
-            // should never happen
-          }
+          dst += scalar::base64::decode_quanta_before_error(
+              dst, buffer, bufferptr, block, src, to_base64);
           return {error_code::INVALID_BASE64_CHARACTER, size_t(src - srcinit),
                   size_t(dst - dstinit)};
         }
@@ -70026,6 +71933,8 @@ compress_decode_base64(char *dst, const char_type *src, size_t srclen,
       *bufferptr = char(val);
       if ((!scalar::base64::is_eight_byte(*src) || val > 64) &&
           !ignore_garbage) {
+        dst += scalar::base64::decode_quanta_before_error(
+            dst, buffer, bufferptr, src, src, to_base64);
         return {error_code::INVALID_BASE64_CHARACTER, size_t(src - srcinit),
                 size_t(dst - dstinit)};
       }
@@ -70480,30 +72389,39 @@ struct utf8_checker {
     this->error |= this->prev_incomplete;
   }
 
+  simdutf_really_inline void check_ascii_input() {
+    this->error |= this->prev_incomplete;
+  }
+
+  simdutf_really_inline void
+  check_non_ascii_input(const simd8x64<uint8_t> &input) {
+    // you might think that a for-loop would work, but under Visual Studio, it
+    // is not good enough.
+    static_assert((simd8x64<uint8_t>::NUM_CHUNKS == 2) ||
+                      (simd8x64<uint8_t>::NUM_CHUNKS == 4),
+                  "We support either two or four chunks per 64-byte block.");
+    if constexpr (simd8x64<uint8_t>::NUM_CHUNKS == 2) {
+      this->check_utf8_bytes(input.chunks[0], this->prev_input_block);
+      this->check_utf8_bytes(input.chunks[1], input.chunks[0]);
+    } else if constexpr (simd8x64<uint8_t>::NUM_CHUNKS == 4) {
+      this->check_utf8_bytes(input.chunks[0], this->prev_input_block);
+      this->check_utf8_bytes(input.chunks[1], input.chunks[0]);
+      this->check_utf8_bytes(input.chunks[2], input.chunks[1]);
+      this->check_utf8_bytes(input.chunks[3], input.chunks[2]);
+    }
+    this->prev_incomplete =
+        is_incomplete(input.chunks[simd8x64<uint8_t>::NUM_CHUNKS - 1]);
+    this->prev_input_block = input.chunks[simd8x64<uint8_t>::NUM_CHUNKS - 1];
+  }
+
   // Returns true if the whole 64-byte block was ASCII (like the icelake
   // checker). Callers that only validate can ignore the return value.
   simdutf_really_inline bool check_next_input(const simd8x64<uint8_t> &input) {
     if (simdutf_likely(is_ascii(input))) {
-      this->error |= this->prev_incomplete;
+      this->check_ascii_input();
       return true;
     } else {
-      // you might think that a for-loop would work, but under Visual Studio, it
-      // is not good enough.
-      static_assert((simd8x64<uint8_t>::NUM_CHUNKS == 2) ||
-                        (simd8x64<uint8_t>::NUM_CHUNKS == 4),
-                    "We support either two or four chunks per 64-byte block.");
-      if constexpr (simd8x64<uint8_t>::NUM_CHUNKS == 2) {
-        this->check_utf8_bytes(input.chunks[0], this->prev_input_block);
-        this->check_utf8_bytes(input.chunks[1], input.chunks[0]);
-      } else if constexpr (simd8x64<uint8_t>::NUM_CHUNKS == 4) {
-        this->check_utf8_bytes(input.chunks[0], this->prev_input_block);
-        this->check_utf8_bytes(input.chunks[1], input.chunks[0]);
-        this->check_utf8_bytes(input.chunks[2], input.chunks[1]);
-        this->check_utf8_bytes(input.chunks[3], input.chunks[2]);
-      }
-      this->prev_incomplete =
-          is_incomplete(input.chunks[simd8x64<uint8_t>::NUM_CHUNKS - 1]);
-      this->prev_input_block = input.chunks[simd8x64<uint8_t>::NUM_CHUNKS - 1];
+      this->check_non_ascii_input(input);
       return false;
     }
   }
@@ -70650,9 +72568,29 @@ bool generic_validate_utf8(const uint8_t *input, size_t length) {
   buf_block_reader<64> reader(input, length);
   size_t next_check = 1024;
   while (reader.has_full_block()) {
-    simd::simd8x64<uint8_t> in(reader.full_block());
-    if (!c.check_next_input(in) &&
-        simdutf_unlikely(reader.block_index() >= next_check)) {
+    if (is_ascii(simd::simd8x64<uint8_t>(reader.full_block()))) {
+      c.check_ascii_input();
+      reader.advance();
+      while (reader.has_full_block()) {
+        if (!is_ascii(simd::simd8x64<uint8_t>(reader.full_block()))) {
+          goto non_ascii;
+        }
+        reader.advance();
+        while (reader.block_index() + 128 < length) {
+          simd::simd8x64<uint8_t> pair(reader.full_block());
+          pair |= simd::simd8x64<uint8_t>(reader.full_block() + 64);
+          if (!is_ascii(pair)) {
+            break;
+          }
+          reader.advance();
+          reader.advance();
+        }
+      }
+      break;
+    }
+  non_ascii:
+    c.check_non_ascii_input(simd::simd8x64<uint8_t>(reader.full_block()));
+    if (simdutf_unlikely(reader.block_index() >= next_check)) {
       if (c.errors()) {
         return false;
       }
@@ -71280,6 +73218,38 @@ namespace {
 namespace utf8_to_utf16 {
 using namespace simd;
 
+// In valid UTF-8, a 3-byte or 4-byte character has two adjacent continuation
+// bytes unless it starts at byte 62 (a lead at byte 63 is left for the next
+// block). Invalid input is caught by the validation as usual.
+simdutf_really_inline bool
+is_1_2_byte_utf8_block(const char *in, uint64_t utf8_continuation_mask) {
+  return (utf8_continuation_mask & (utf8_continuation_mask >> 1)) == 0 &&
+         uint8_t(in[62]) < 0xe0;
+}
+
+// Converts a block with only 1-byte and 2-byte characters, 16 bytes at a
+// time. Each chunk can write up to 8 code units past its output. A lead byte
+// at position 63 is left for the next block, so blocks still start on a code
+// point.
+template <endianness endian>
+simdutf_really_inline size_t convert_1_2_byte_utf8_block_to_utf16(
+    const char *in, uint64_t utf8_leading_mask, char16_t *&utf16_output) {
+  size_t consumed = 64;
+  if (uint8_t(in[63]) >= 0xc0) {
+    utf8_leading_mask &= ~(uint64_t(1) << 63);
+    consumed = 63;
+  }
+  utf16_output += convert_1_2_byte_utf8_to_utf16_16<endian>(
+      in, uint16_t(utf8_leading_mask), utf16_output);
+  utf16_output += convert_1_2_byte_utf8_to_utf16_16<endian>(
+      in + 16, uint16_t(utf8_leading_mask >> 16), utf16_output);
+  utf16_output += convert_1_2_byte_utf8_to_utf16_16<endian>(
+      in + 32, uint16_t(utf8_leading_mask >> 32), utf16_output);
+  utf16_output += convert_1_2_byte_utf8_to_utf16_16<endian>(
+      in + 48, uint16_t(utf8_leading_mask >> 48), utf16_output);
+  return consumed;
+}
+
 simdutf_really_inline simd8<uint8_t>
 check_special_cases(const simd8<uint8_t> input, const simd8<uint8_t> prev1) {
   // Bit 0 = Too Short (lead byte/ASCII followed by lead byte/ASCII)
@@ -71489,6 +73459,11 @@ struct validating_transcoder {
           return 0; // error
         }
         uint64_t utf8_leading_mask = ~utf8_continuation_mask;
+        if (is_1_2_byte_utf8_block(in + pos, utf8_continuation_mask)) {
+          pos += convert_1_2_byte_utf8_block_to_utf16<endian>(
+              in + pos, utf8_leading_mask, utf16_output);
+          continue;
+        }
         uint64_t utf8_end_of_code_point_mask = utf8_leading_mask >> 1;
         // We process in blocks of up to 12 bytes except possibly
         // for fast paths which may process up to 16 bytes. For the
@@ -71594,6 +73569,11 @@ struct validating_transcoder {
           return res;
         }
         uint64_t utf8_leading_mask = ~utf8_continuation_mask;
+        if (is_1_2_byte_utf8_block(in + pos, utf8_continuation_mask)) {
+          pos += convert_1_2_byte_utf8_block_to_utf16<endian>(
+              in + pos, utf8_leading_mask, utf16_output);
+          continue;
+        }
         uint64_t utf8_end_of_code_point_mask = utf8_leading_mask >> 1;
         // We process in blocks of up to 12 bytes except possibly
         // for fast paths which may process up to 16 bytes. For the
@@ -71668,6 +73648,9 @@ simdutf_warn_unused size_t convert_valid(const char *input, size_t size,
   // generic directory.
   size_t pos = 0;
   char16_t *start{utf16_output};
+  // After a 1-byte/2-byte block, convert_1_2_byte_utf8_block_to_utf16 writes
+  // at most 5 code units past its output (the last 8 bytes hold at least 3
+  // leading bytes), and 16 valid bytes always give at least 6 code units.
   const size_t safety_margin = 16; // to avoid overruns!
   while (pos + 64 + safety_margin <= size) {
     // this loop could be unrolled further. For example, we could process the
@@ -71685,6 +73668,11 @@ simdutf_warn_unused size_t convert_valid(const char *input, size_t size,
       // -65 is 0b10111111 in two-complement's, so largest possible continuation
       // byte
       uint64_t utf8_leading_mask = ~utf8_continuation_mask;
+      if (is_1_2_byte_utf8_block(input + pos, utf8_continuation_mask)) {
+        pos += convert_1_2_byte_utf8_block_to_utf16<endian>(
+            input + pos, utf8_leading_mask, utf16_output);
+        continue;
+      }
       // The *start* of code points is not so useful, rather, we want the *end*
       // of code points.
       uint64_t utf8_end_of_code_point_mask = utf8_leading_mask >> 1;
@@ -72320,6 +74308,13 @@ count_code_points_bytemask(const char *in, size_t size) {
     }
   }
 
+  for (; pos + N <= size; pos += N) {
+    const auto input =
+        simd8<int8_t>::load(reinterpret_cast<const int8_t *>(in + pos));
+    local -= vector_u8(input > int8_t(-65));
+    iterations += 1;
+  }
+
   if (iterations > 0) {
     count += local.sum_bytes();
   }
@@ -72892,10 +74887,9 @@ const result validate_utf16_with_errors(const char16_t *input, size_t size) {
 }
 
 template <endianness big_endian>
-const result validate_utf16_as_ascii_with_errors(const char16_t *input,
-                                                 size_t size) {
+bool validate_utf16_as_ascii(const char16_t *input, size_t size) {
   if (simdutf_unlikely(size == 0)) {
-    return result(error_code::SUCCESS, 0);
+    return true;
   }
   size_t pos = 0;
   for (; pos < size / 32 * 32; pos += 32) {
@@ -72906,22 +74900,12 @@ const result validate_utf16_as_ascii_with_errors(const char16_t *input,
     }
     uint64_t matches = input_vec.lteq(uint16_t(0x7f));
     if (~matches) {
-      // Found a match, return the first one
-      int index = trailing_zeroes(~matches) / 2;
-      return result(error_code::TOO_LARGE, pos + index);
+      return false;
     }
   }
 
   // Scalar tail
-  while (pos < size) {
-
-    char16_t v = scalar::utf16::swap_if_needed<big_endian>(input[pos]);
-    if (v > 0x7F) {
-      return result(error_code::TOO_LARGE, pos);
-    }
-    pos++;
-  }
-  return result(error_code::SUCCESS, size);
+  return scalar::utf16::validate_as_ascii<big_endian>(input + pos, size - pos);
 }
 
 } // namespace utf16
@@ -73508,17 +75492,13 @@ simdutf_warn_unused result implementation::validate_ascii_with_errors(
 simdutf_warn_unused bool
 implementation::validate_utf16le_as_ascii(const char16_t *buf,
                                           size_t len) const noexcept {
-  return lsx::utf16::validate_utf16_as_ascii_with_errors<endianness::LITTLE>(
-             buf, len)
-             .error == SUCCESS;
+  return lsx::utf16::validate_utf16_as_ascii<endianness::LITTLE>(buf, len);
 }
 
 simdutf_warn_unused bool
 implementation::validate_utf16be_as_ascii(const char16_t *buf,
                                           size_t len) const noexcept {
-  return lsx::utf16::validate_utf16_as_ascii_with_errors<endianness::BIG>(buf,
-                                                                          len)
-             .error == SUCCESS;
+  return lsx::utf16::validate_utf16_as_ascii<endianness::BIG>(buf, len);
 }
 #endif // SIMDUTF_FEATURE_UTF16 && SIMDUTF_FEATURE_ASCII
 #if SIMDUTF_FEATURE_UTF16 || SIMDUTF_FEATURE_DETECT_ENCODING
@@ -74650,17 +76630,23 @@ simdutf_warn_unused size_t implementation::binary_length_from_base64(
 #include <stdbool.h>
 #include <stdint.h>
 
-#ifdef __has_include
-  #if __has_include(<uchar.h>)
-    #include <uchar.h>
-  #else // __has_include(<uchar.h>)
+/* char16_t and char32_t are built-in types in C++. The fallback below is for C
+   compilers that lack <uchar.h>; defining these macros in C++ rewrites every
+   later use of the keywords and breaks the build on systems without
+   <uchar.h> (for example some macOS SDKs). */
+#ifndef __cplusplus
+  #ifdef __has_include
+    #if __has_include(<uchar.h>)
+      #include <uchar.h>
+    #else // __has_include(<uchar.h>)
+      #define char16_t uint16_t
+      #define char32_t uint32_t
+    #endif // __has_include(<uchar.h>)
+  #else    // __has_include(<uchar.h>)
     #define char16_t uint16_t
     #define char32_t uint32_t
-  #endif // __has_include(<uchar.h>)
-#else    // __has_include(<uchar.h>)
-  #define char16_t uint16_t
-  #define char32_t uint32_t
-#endif // __has_include
+  #endif // __has_include
+#endif   // __cplusplus
 
 #ifdef __cplusplus
 extern "C" {
