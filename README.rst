@@ -92,9 +92,6 @@ As such, ``pybase64`` provides the Python 3.15 API to all Python versions it sup
 The difference shows mostly when you want to use arguments added in Python 3.15 - such as ``padded=False`` - where
 ``fastpybase64`` will fallback to the stdlib ``base64`` module with a failure on Python<3.15.
 
-``pybase64`` always resize the decoded object while ``fastpybase64`` uses a specific heuristic (and/or configuration).
-
-
 Benchmark
 =========
 

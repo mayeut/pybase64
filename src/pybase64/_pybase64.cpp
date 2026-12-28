@@ -20,6 +20,12 @@ extern "C" {
 #include <arm_neon.h>
 #endif
 
+#if defined(GRAALVM_PYTHON) || defined(PYPY_VERSION)
+#define PYBASE64_IMPL_CPYTHON 0
+#else
+#define PYBASE64_IMPL_CPYTHON 1
+#endif
+
 #if (defined(Py_TARGET_ABI3T) || !defined(Py_GIL_DISABLED))
 #define PYBASE64_HAS_GIL 1
 #else
@@ -117,8 +123,19 @@ struct ByteArrayWriter
     }
     inline PyObject* finish(Py_ssize_t size) noexcept {
         if (size != _size) {
-            if (PyByteArray_Resize(_object, size) == -1) { /* GCOVR_EXCL_BR_WITHOUT_HIT: 1/2 */
-                return nullptr; /* GCOVR_EXCL_LINE */
+            assert(size <= _size);
+#if PYBASE64_IMPL_CPYTHON
+            auto const size_diff = _size - size;
+            if ((size_diff < 8) | (size_diff < (_size / 64))) {
+                data[size] = '\0';
+                Py_SET_SIZE(_object, size);
+            }
+            else
+#endif
+            {
+                if (PyByteArray_Resize(_object, size) == -1) { /* GCOVR_EXCL_BR_WITHOUT_HIT: 1/2 */
+                    return nullptr; /* GCOVR_EXCL_LINE */
+                }
             }
         }
         PyObject* result = _object;
@@ -182,7 +199,18 @@ struct BytesWriter
 #else
         auto result = _object;
         if (size != _size) {
-            _PyBytes_Resize(&result, size);
+            assert(size <= _size);
+#if PYBASE64_IMPL_CPYTHON
+            auto const size_diff = _size - size;
+            if ((size_diff < 8) | (size_diff < (_size / 64))) {
+                data[size] = '\0';
+                Py_SET_SIZE(result, size);
+            }
+            else
+#endif
+            {
+                _PyBytes_Resize(&result, size);
+            }
         }
 #endif
         _object = nullptr;
@@ -1375,9 +1403,7 @@ static PyObject* decode_impl_core(PyObject* self, BufferOrStrInput& in, char con
     auto const implementation = state->active_implementation;
 
     /* exact out_len recomputed at the end */
-    size_t out_len = ((alphabet == nullptr) || ((alphabet[0] != '=') & (alphabet[1] != '='))) ?
-        implementation->maximal_binary_length_from_base64(in.data, in.size) :
-        (in.size / 4U) * 3U + 3U;
+    size_t out_len = (in.size / 4U) * 3U + 3U;
     Writer writer;
     if (!writer.create(Py_ssize_t(out_len))) { /* GCOVR_EXCL_BR_WITHOUT_HIT: 2/4 */
         return nullptr; /* GCOVR_EXCL_LINE */
