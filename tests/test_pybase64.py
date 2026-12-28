@@ -534,7 +534,7 @@ def test_cpu_detection(request: pytest.FixtureRequest) -> None:
         "spr": ("icelake", "haswell", "westmere", "fallback"),  # AVX512VBMI
         "neon": ("arm64",),  # NEON
     }[cpu] == utils.simd_runtime_paths
-    if cpu == "hsw":
+    if cpu in {"hsw", "neon"}:
         with pytest.raises(LookupError, match="icelake"):
             pybase64._set_simd_path("icelake")  # type: ignore[attr-defined]
 
