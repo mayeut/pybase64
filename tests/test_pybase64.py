@@ -897,6 +897,7 @@ def test_decode_edge_cases(dfn: Decode) -> None:
         dfn(b"YQ=)", padded=False, validate=True)
     assert dfn(b"YQ=)", padded=False) == b"a"
     assert dfn(b"YQ=)", padded=False, ignorechars=b")=") == b"a"
+    assert dfn(b"YQ==", altchars=b"=!", validate=True) == b"a\x0f\xbe"
 
 
 def test_invalid_binascii_error(
@@ -922,6 +923,7 @@ def test_invalid_binascii_error(
 
 @param_decode_functions
 @utils.param_simd
+@pytest.mark.parametrize("padded", [True, False])
 @pytest.mark.parametrize("altchars", [b"+/", b"-_"])
 @pytest.mark.parametrize(
     ("vector", "expected"),
@@ -936,39 +938,49 @@ def test_invalid_binascii_error(
 def test_canonical_valid(
     dfn: Decode,
     simd: int,
+    padded: bool,
     altchars: bytes,
     vector: bytes,
     expected: bytes,
 ) -> None:
     utils.unused_args(simd)
-    assert dfn(vector, altchars=altchars, validate=True, canonical=True) == expected
-    assert dfn(vector, altchars=altchars, canonical=True) == expected
-    vector = bytes(v for v in vector if v != ord("="))
-    assert dfn(vector, altchars=altchars, validate=True, canonical=True, padded=False) == expected
-    assert dfn(vector, altchars=altchars, canonical=True, padded=False) == expected
+    if not padded:
+        vector = bytes(v for v in vector if v != ord("="))
+    assert dfn(vector, altchars=altchars, validate=True, canonical=True, padded=padded) == expected
+    assert dfn(vector, altchars=altchars, canonical=True, padded=padded) == expected
 
 
 @param_decode_functions
 @utils.param_simd
+@pytest.mark.parametrize("padded", [True, False])
 @pytest.mark.parametrize("altchars", [b"+/", b"-_"])
 @pytest.mark.parametrize(
     ("vector", "expected"),
-    [(b"AB==", b"\x00"), (b"AP==", b"\x00"), (b"AAB=", b"\x00\x00"), (b"AAD=", b"\x00\x00")],
+    [
+        (b"AB==", b"\x00"),
+        (b"AP==", b"\x00"),
+        (b"A0==", b"\x03"),
+        (b"AAB=", b"\x00\x00"),
+        (b"AAD=", b"\x00\x00"),
+    ],
 )
 def test_canonical_invalid(
     dfn: Decode,
     simd: int,
+    padded: bool,
     altchars: bytes,
     vector: bytes,
     expected: bytes,
 ) -> None:
     utils.unused_args(simd)
-    assert dfn(vector, altchars=altchars, validate=True) == expected
-    assert dfn(vector, altchars=altchars) == expected
+    if not padded:
+        vector = bytes(v for v in vector if v != ord("="))
+    assert dfn(vector, altchars=altchars, validate=True, padded=padded) == expected
+    assert dfn(vector, altchars=altchars, padded=padded) == expected
     with pytest.raises(BinAsciiError, match=re.escape("Non-zero padding bits")):
-        dfn(vector, altchars=altchars, validate=True, canonical=True)
+        dfn(vector, altchars=altchars, validate=True, canonical=True, padded=padded)
     with pytest.raises(BinAsciiError, match=re.escape("Non-zero padding bits")):
-        dfn(vector, altchars=altchars, canonical=True)
+        dfn(vector, altchars=altchars, canonical=True, padded=padded)
 
 
 @param_decode_functions

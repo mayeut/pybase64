@@ -1194,11 +1194,14 @@ static bool get_ignorechars_buffer(PyObject* object, BufferInput& buffer, char c
     return swap_input(buffer, writer.finish());
 }
 
-static void validate_result(simdutf::result& result, char const* in, size_t in_length, bool padded)
+static void validate_result(simdutf::result& result, char const* in, size_t in_length, bool padded, bool canonical)
 {
     assert(in_length > 0); /* size 0 uses a fast path */
     if (result.is_err()) {
         return;
+    }
+    if (padded & canonical) {
+        return; /* we use strict last chunk handling in this case */
     }
     /* check no characters skipped */
     size_t remainder = in_length % 4;
@@ -1218,7 +1221,8 @@ static void validate_result(simdutf::result& result, char const* in, size_t in_l
         return;
     }
     /* unpadded */
-    if (in[in_length - 1] == '=') {
+    char const last_char = in[in_length - 1];
+    if (last_char == '=') {
         result.error = simdutf::error_code::INVALID_BASE64_CHARACTER;
         return;
     }
@@ -1237,6 +1241,76 @@ static void validate_result(simdutf::result& result, char const* in, size_t in_l
     }
     if (result.count != expected_len) {
         result.error = simdutf::error_code::INVALID_BASE64_CHARACTER;
+        return;
+    }
+    if (canonical) {
+        /* check last char */
+        uint8_t mask = 0U;
+        switch (remainder)
+        {
+        case 2:
+            mask = 0xfU;
+            break;
+        case 3:
+            mask = 0x3U;
+            break;
+        }
+        uint8_t const last_decoded = base64_table_dec_8bit[static_cast<uint8_t>(last_char)];
+        if (last_decoded & mask) {
+            result.error = simdutf::error_code::BASE64_EXTRA_BITS;
+            return;
+        }
+    }
+}
+
+static void validate_result_ignorechars(simdutf::result& result, char const* in, size_t in_length, bool padded, bool canonical)
+{
+    assert(in_length > 0); /* size 0 uses a fast path */
+    if (result.is_err()) {
+        return;
+    }
+    if (padded & canonical) {
+        return; /* we use strict last chunk handling in this case */
+    }
+    size_t end = in_length;
+    while ((end > 0) && simdutf::base64_ignorable(in[end - 1], simdutf::base64_options::base64_default)) {
+      end--;
+    }
+    if (padded) {
+        size_t padding = 0;
+        while ((padding < end) && (in[end - 1 - padding] == '=')) {
+          padding++;
+        }
+        static const size_t expected_padding[3] = {0, 2, 1};
+        if (padding != expected_padding[result.count % 3]) {
+            result.error = simdutf::error_code::INVALID_BASE64_CHARACTER;
+        }
+        return;
+    }
+    if (end > 0) {
+        char const last_char = in[end - 1];
+        if (last_char == '=') {
+            result.error = simdutf::error_code::INVALID_BASE64_CHARACTER;
+            return;
+        }
+        if (canonical) {
+            /* check last char */
+            uint8_t mask = 0U;
+            switch (result.count % 3)
+            {
+            case 1:
+                mask = 0xfU;
+                break;
+            case 2:
+                mask = 0x3U;
+                break;
+            }
+            uint8_t const last_decoded = base64_table_dec_8bit[static_cast<uint8_t>(last_char)];
+            if (last_decoded & mask) {
+                result.error = simdutf::error_code::BASE64_EXTRA_BITS;
+                return;
+            }
+        }
     }
 }
 
@@ -1301,13 +1375,15 @@ static PyObject* decode_impl_core(PyObject* self, BufferOrStrInput& in, char con
     auto const implementation = state->active_implementation;
 
     /* exact out_len recomputed at the end */
-    size_t out_len = implementation->maximal_binary_length_from_base64(in.data, in.size);
+    size_t out_len = ((alphabet == nullptr) || ((alphabet[0] != '=') & (alphabet[1] != '='))) ?
+        implementation->maximal_binary_length_from_base64(in.data, in.size) :
+        (in.size / 4U) * 3U + 3U;
     Writer writer;
     if (!writer.create(Py_ssize_t(out_len))) { /* GCOVR_EXCL_BR_WITHOUT_HIT: 2/4 */
         return nullptr; /* GCOVR_EXCL_LINE */
     }
 
-    auto const lcho = canonical ? simdutf::strict : simdutf::loose;
+    auto const lcho = (padded & canonical) ? simdutf::strict : simdutf::loose;
     if (fast_path) {
         simdutf::result result{};
         if (alphabet != nullptr) {
@@ -1338,7 +1414,7 @@ static PyObject* decode_impl_core(PyObject* self, BufferOrStrInput& in, char con
             if (result.is_ok()) {
                 translate_fn(src, cache, len, alphabet, &has_bad_char);
                 result = implementation->base64_to_binary(cache, len, dst, options, lcho);
-                validate_result(result, cache, len, padded);
+                validate_result(result, cache, len, padded, canonical);
                 out_len = result.count + (dst - writer.data);
             }
         }
@@ -1346,7 +1422,7 @@ static PyObject* decode_impl_core(PyObject* self, BufferOrStrInput& in, char con
             /* not interacting with Python objects from here, release the GIL */
             AllowThreads _{in.size};
             result = implementation->base64_to_binary(in.data, in.size, writer.data, options, lcho);
-            validate_result(result, in.data, in.size, padded);
+            validate_result(result, in.data, in.size, padded, canonical);
             out_len = result.count;
         }
         if (result.is_err()) {
@@ -1387,24 +1463,10 @@ static PyObject* decode_impl_core(PyObject* self, BufferOrStrInput& in, char con
                 options = padded ? simdutf::base64_url_with_padding : simdutf::base64_url;
             }
             auto result = implementation->base64_to_binary(in.data, in.size, writer.data, options, lcho);
+            validate_result_ignorechars(result, in.data, in.size, padded, canonical);
             if (result.is_ok()) {
-                bool padding_ok = true;
-                if (padded && (lcho != simdutf::strict)) {
-                    size_t end = in.size;
-                    while ((end > 0) && simdutf::base64_ignorable(in.data[end - 1], simdutf::base64_options::base64_default)) {
-                      end--;
-                    }
-                    size_t padding = 0;
-                    while ((padding < end) && (in.data[end - 1 - padding] == '=')) {
-                      padding++;
-                    }
-                    static const size_t expected_padding[3] = {0, 2, 1};
-                    padding_ok = padding == expected_padding[result.count % 3];
-                }
-                if (padding_ok) {
-                    use_fallback = false;
-                    out_len = result.count;
-                }
+                use_fallback = false;
+                out_len = result.count;
             }
         }
         if (use_fallback)  {
