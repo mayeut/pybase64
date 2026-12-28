@@ -1263,7 +1263,7 @@ static void validate_result(simdutf::result& result, char const* in, size_t in_l
     }
 }
 
-static void validate_result_ignorechars(simdutf::result& result, char const* in, size_t in_length, bool padded, bool canonical)
+static void validate_result_ignorechars(simdutf::result& result, char const* in, size_t in_length, bool padded, bool ignore_padding, bool canonical)
 {
     assert(in_length > 0); /* size 0 uses a fast path */
     if (result.is_err()) {
@@ -1274,18 +1274,22 @@ static void validate_result_ignorechars(simdutf::result& result, char const* in,
     }
     size_t end = in_length;
     while ((end > 0) && simdutf::base64_ignorable(in[end - 1], simdutf::base64_options::base64_default)) {
-      end--;
+        end--;
+    }
+    size_t padding = 0;
+    while ((padding < end) && (in[end - 1 - padding] == '=')) {
+        padding++;
     }
     if (padded) {
-        size_t padding = 0;
-        while ((padding < end) && (in[end - 1 - padding] == '=')) {
-          padding++;
-        }
         static const size_t expected_padding[3] = {0, 2, 1};
         if (padding != expected_padding[result.count % 3]) {
             result.error = simdutf::error_code::INVALID_BASE64_CHARACTER;
         }
         return;
+    }
+    if (ignore_padding) {
+        assert(padding <= end);
+        end -= padding;
     }
     if (end > 0) {
         char const last_char = in[end - 1];
@@ -1442,16 +1446,20 @@ static PyObject* decode_impl_core(PyObject* self, BufferOrStrInput& in, char con
         assert((user_ignorechars || !validation) && (ignorechars_object != nullptr));
         bool use_fallback = true;
         bool try_simdutf = false;
+        bool ignore_padding = false;
         if ((alphabet == nullptr) | (alphabet == url_alphabet)) {
             if (ignorechars_object == state->ignoreCharsValidateFalse) {
                 try_simdutf = true;
+                ignore_padding = true;
             }
             else if ((in.size / 2) > ignorechars.size) {
                 constexpr uint64_t one = 1;
                 constexpr uint64_t skip_mask = one << ' ' | one << '\t' | one << '\f' | one << '\r' | one << '\n';
                 uint64_t mask = 0;
                 for (size_t i = 0; i < ignorechars.size; ++i) {
-                    mask |= one << std::min(static_cast<int>(static_cast<unsigned char>(ignorechars.data[i])), 63);
+                    char const ignore_char = ignorechars.data[i];
+                    mask |= one << std::min(static_cast<int>(static_cast<unsigned char>(ignore_char)), 63);
+                    ignore_padding |= ignore_char == '=';
                 }
                 try_simdutf = (mask & skip_mask) == skip_mask;
             }
@@ -1463,7 +1471,7 @@ static PyObject* decode_impl_core(PyObject* self, BufferOrStrInput& in, char con
                 options = simdutf::base64_url;
             }
             auto result = implementation->base64_to_binary(in.data, in.size, writer.data, options, lcho);
-            validate_result_ignorechars(result, in.data, in.size, padded, canonical);
+            validate_result_ignorechars(result, in.data, in.size, padded, ignore_padding, canonical);
             if (result.is_ok()) {
                 use_fallback = false;
                 out_len = result.count;
