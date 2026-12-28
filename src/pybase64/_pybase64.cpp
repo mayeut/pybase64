@@ -1741,16 +1741,7 @@ static PyObject* _set_simd_path(PyObject* self, PyObject* arg)
     if (implementation == nullptr || !implementation->supported_by_runtime_system()) {
         return PyErr_Format(PyExc_LookupError, "can't find a supported implementation %R", arg);
     }
-#if PY_VERSION_HEX >= 0x030d0000
-    static PyMutex mutex = {0};
-    PyMutex_Lock(&mutex);
-#endif
-    if (implementation != state->active_implementation) {
-        state->active_implementation = implementation;
-    }
-#if PY_VERSION_HEX >= 0x030d0000
-    PyMutex_Unlock(&mutex);
-#endif
+    state->active_implementation = implementation;
     Py_RETURN_NONE;
 }
 
