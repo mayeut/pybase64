@@ -562,9 +562,9 @@ def test_available_implementations() -> None:  # pragma: no cover
 @param_encode_functions
 def test_enc_multi_dimensional(efn: Encode) -> None:
     source = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUV"
-    vector = memoryview(source).cast("B", (4, len(source) // 4))
-    assert vector.c_contiguous
-    test = efn(vector, None)
+    with memoryview(source) as mvs, mvs.cast("B", (4, len(source) // 4)) as vector:
+        assert vector.c_contiguous
+        test = efn(vector, None)
     base = base64.b64encode(source)
     assert test == base
 
@@ -572,9 +572,9 @@ def test_enc_multi_dimensional(efn: Encode) -> None:
 @param_decode_functions
 def test_dec_multi_dimensional(dfn: Decode) -> None:
     source = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUV"
-    vector = memoryview(source).cast("B", (4, len(source) // 4))
-    assert vector.c_contiguous
-    test = dfn(vector, None)
+    with memoryview(source) as mvs, mvs.cast("B", (4, len(source) // 4)) as vector:
+        assert vector.c_contiguous
+        test = dfn(vector, None)
     base = base64.b64decode(source)
     assert test == base
 
@@ -771,8 +771,6 @@ def test_ignorechars_altchars_limit(dfn: Decode, simd: int) -> None:
 def test_ignorechars(dfn: Decode, simd: int) -> None:
     utils.unused_args(simd)  # simd is a parameter in order to control the order of tests
     assert dfn(b"YW\nJj", ignorechars=b"\n") == b"abc"
-    assert dfn(b"YW\nJj", ignorechars=bytearray(b"\n")) == b"abc"
-    assert dfn(b"YW\nJj", ignorechars=memoryview(b"\n")) == b"abc"
     assert dfn(b"{YWJj", ignorechars=b"{}") == b"abc"
     assert dfn(b"Y}WJj", ignorechars=b"{}") == b"abc"
     assert dfn(b"YW{Jj", ignorechars=b"{}") == b"abc"

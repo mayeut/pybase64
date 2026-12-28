@@ -4,6 +4,7 @@ import array
 import base64
 import re
 import sys
+from contextlib import contextmanager, nullcontext
 
 import pytest
 
@@ -13,7 +14,8 @@ from . import utils
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
-    from typing import Any
+    from collections.abc import Generator
+    from typing import Any, Literal
 
 # three positional arg 's', 'altchars', 'validate'
 DECODE_FUNCTIONS = ["b64decode", "b64decode_as_bytearray"]
@@ -53,6 +55,18 @@ def run_ref(
         return None, type(e), str(e)
 
 
+@contextmanager
+def mv_cast(s: bytes, format_: Literal["B"], shape: tuple[int, ...]) -> Generator[Any, None, None]:
+    with memoryview(s) as mv, mv.cast(format_, shape) as _s:
+        yield _s
+
+
+@contextmanager
+def mv_slice_step2(s: bytes) -> Generator[Any, None, None]:
+    with memoryview(s) as mv, mv[::2] as _s:
+        yield _s
+
+
 @pytest.mark.parametrize("function", ALL_FUNCTIONS)
 def test_no_args(function: str) -> None:
     fn = getattr(pybase64, function)
@@ -76,44 +90,45 @@ def test_s_twice(function: str) -> None:
 
 @pytest.mark.parametrize("function", ALL_FUNCTIONS)
 @pytest.mark.parametrize(
-    "s",
+    "make_s",
     [
-        None,
-        _InvalidType(),
-        42,
-        42.0,
-        "€€€€",
-        b"Zm9v",
-        "Zm9v",
-        "Zm9v\x80",
-        bytearray(b"Zm9v"),
-        memoryview(b"Zm9v"),
-        memoryview(b"ZZmm99vv")[::2],
-        array.array("B", b"Zm9v"),
-        array.array("i", [0, 1, 2, 3]),
-        memoryview(b"Zm9v").cast("B", (2, 2)),
+        lambda: nullcontext(None),
+        lambda: nullcontext(_InvalidType()),
+        lambda: nullcontext(42),
+        lambda: nullcontext(42.0),
+        lambda: nullcontext("€€€€"),
+        lambda: nullcontext(b"Zm9v"),
+        lambda: nullcontext("Zm9v"),
+        lambda: nullcontext("Zm9v\x80"),
+        lambda: nullcontext(bytearray(b"Zm9v")),
+        lambda: memoryview(b"Zm9v"),
+        lambda: mv_slice_step2(b"ZZmm99vv"),
+        lambda: nullcontext(array.array("B", b"Zm9v")),
+        lambda: nullcontext(array.array("i", [0, 1, 2, 3])),
+        lambda: mv_cast(b"Zm9v", "B", (2, 2)),
     ],
 )
-def test_s_type(function: str, s: Any) -> None:
-    fn = getattr(pybase64, function)
-    result_ref, error_type, error_message = run_ref(function, s)
-    if sys.implementation.name != "cpython" and not getattr(s, "c_contiguous", True):
-        if function == "decodebytes":
-            result_ref = None
-            error_type = TypeError
-        if sys.version_info < (3, 11) and "encode" in function:
-            result_ref = None
-            error_type = BufferError
-    if result_ref is not None:
-        result = fn(s)
-        result = result.encode("utf-8") if isinstance(result, str) else bytes(result)
-        assert result_ref == result
-    else:
-        match_kwargs: dict[str, str] = {}
-        if sys.implementation.name == "cpython":
-            match_kwargs = {"match": re.escape(error_message)}
-        with pytest.raises(error_type, **match_kwargs):  # type: ignore[call-overload]
-            fn(s)
+def test_s_type(function: str, make_s: Any) -> None:
+    with make_s() as s:
+        fn = getattr(pybase64, function)
+        result_ref, error_type, error_message = run_ref(function, s)
+        if sys.implementation.name != "cpython" and not getattr(s, "c_contiguous", True):
+            if function == "decodebytes":
+                result_ref = None
+                error_type = TypeError
+            if sys.version_info < (3, 11) and "encode" in function:
+                result_ref = None
+                error_type = BufferError
+        if result_ref is not None:
+            result = fn(s)
+            result = result.encode("utf-8") if isinstance(result, str) else bytes(result)
+            assert result_ref == result
+        else:
+            match_kwargs: dict[str, str] = {}
+            if sys.implementation.name == "cpython":
+                match_kwargs = {"match": re.escape(error_message)}
+            with pytest.raises(error_type, **match_kwargs):  # type: ignore[call-overload]
+                fn(s)
 
 
 @pytest.mark.parametrize("function", ALL_FUNCTIONS)
@@ -155,49 +170,51 @@ def relaxed_input(altchars: Any) -> Any:
 
 @pytest.mark.parametrize("function", ALTCHARS_FUNCTIONS)
 @pytest.mark.parametrize(
-    "altchars",
+    "make_altchars",
     [
-        None,
-        _InvalidType(),
-        42,
-        42.0,
-        b"",
-        b"-",
-        b"-__",
-        "€€",
-        b"/+",
-        "/+",
-        bytearray(b"/+"),
-        memoryview(b"/ + ")[::2],
-        array.array("B", b"/+"),
-        array.array("h", [9]),
-        memoryview(b"/+").cast("B", (1, 2)),
+        lambda: nullcontext(None),
+        lambda: nullcontext(_InvalidType()),
+        lambda: nullcontext(42),
+        lambda: nullcontext(42.0),
+        lambda: nullcontext(b""),
+        lambda: nullcontext(b"-"),
+        lambda: nullcontext(b"-__"),
+        lambda: nullcontext("€€"),
+        lambda: nullcontext(b"/+"),
+        lambda: nullcontext("/+"),
+        lambda: nullcontext(bytearray(b"/+")),
+        lambda: memoryview(b"/+"),
+        lambda: mv_slice_step2(b"/ + "),
+        lambda: nullcontext(array.array("B", b"/+")),
+        lambda: nullcontext(array.array("h", [9])),
+        lambda: mv_cast(b"/+", "B", (1, 2)),
     ],
 )
-def test_altchars_type(function: str, altchars: Any) -> None:
-    fn = getattr(pybase64, function)
-    s = b"Zm9v"
-    result_ref, error_type, error_message = run_ref(function, s, relaxed_input(altchars))
-    if error_message in {
-        "can't concat str to bytes",
-        "a bytes-like object is required, not 'str'",
-        "cannot convert a (unicode) str object to bytes",
-        "expected a bytes-like object, str found",
-    }:
-        error_type = ValueError
-        error_message = "string argument should contain only ASCII characters"
-    if error_type is AssertionError:
-        error_type = ValueError
-    if result_ref is not None:
-        result = fn(s, altchars)
-        result = result.encode("utf-8") if isinstance(result, str) else bytes(result)
-        assert result_ref == result
-    else:
-        match_kwargs: dict[str, str] = {}
-        if sys.version_info[:2] >= (3, 12):
-            match_kwargs = {"match": re.escape(error_message)}
-        with pytest.raises(error_type, **match_kwargs):  # type: ignore[call-overload]
-            fn(s, altchars)
+def test_altchars_type(function: str, make_altchars: Any) -> None:
+    with make_altchars() as altchars:
+        fn = getattr(pybase64, function)
+        s = b"Zm9v"
+        result_ref, error_type, error_message = run_ref(function, s, relaxed_input(altchars))
+        if error_message in {
+            "can't concat str to bytes",
+            "a bytes-like object is required, not 'str'",
+            "cannot convert a (unicode) str object to bytes",
+            "expected a bytes-like object, str found",
+        }:
+            error_type = ValueError
+            error_message = "string argument should contain only ASCII characters"
+        if error_type is AssertionError:
+            error_type = ValueError
+        if result_ref is not None:
+            result = fn(s, altchars)
+            result = result.encode("utf-8") if isinstance(result, str) else bytes(result)
+            assert result_ref == result
+        else:
+            match_kwargs: dict[str, str] = {}
+            if sys.version_info[:2] >= (3, 12):
+                match_kwargs = {"match": re.escape(error_message)}
+            with pytest.raises(error_type, **match_kwargs):  # type: ignore[call-overload]
+                fn(s, altchars)
 
 
 @pytest.mark.parametrize("function", ALL_FUNCTIONS)
@@ -258,48 +275,49 @@ def test_ignorechars_kwarg(function: str) -> None:
 
 @pytest.mark.parametrize("function", DECODE_FUNCTIONS)
 @pytest.mark.parametrize(
-    "ignorechars",
+    "make_ignorechars",
     [
-        None,
-        _InvalidType(),
-        42,
-        42.0,
-        "€€€€",
-        "\n",
-        "\n\x80",
-        b"\n",
-        bytearray(b"\n"),
-        memoryview(b"\n"),
-        memoryview(b"\r \n ")[::2],
-        array.array("B", b"\n"),
-        array.array("i", [ord("\n")]),
-        memoryview(b"\n\r\t ").cast("B", (2, 2)),
+        lambda: nullcontext(None),
+        lambda: nullcontext(_InvalidType()),
+        lambda: nullcontext(42),
+        lambda: nullcontext(42.0),
+        lambda: nullcontext("€€€€"),
+        lambda: nullcontext("\n"),
+        lambda: nullcontext("\n\x80"),
+        lambda: nullcontext(b"\n"),
+        lambda: nullcontext(bytearray(b"\n")),
+        lambda: memoryview(b"\n"),
+        lambda: mv_slice_step2(b"\r \n "),
+        lambda: nullcontext(array.array("B", b"\n")),
+        lambda: nullcontext(array.array("i", [ord("\n")])),
+        lambda: mv_cast(b"\n\r\t ", "B", (2, 2)),
     ],
 )
-def test_ignorechars_type(function: str, ignorechars: Any) -> None:
-    fn = getattr(pybase64, function)
-    s = b"Zm\n9v"
-    error_type: type[BaseException] | None
-    if sys.version_info >= (3, 15):
-        _, error_type, error_message = run_ref(function, s, ignorechars=ignorechars)
-    elif (
-        sys.version_info < (3, 11)
-        and sys.implementation.name == "pypy"
-        and not getattr(ignorechars, "c_contiguous", True)
-    ):
-        error_type, error_message = BufferError, ""
-    else:
-        # ignorechars accepts the same types as b64encode 's'
-        _, error_type, error_message = run_ref("b64encode", ignorechars)
-    if error_type is None:
-        result = bytes(fn(s, ignorechars=ignorechars))
-        assert result == b"foo"
-    else:
-        match_kwargs: dict[str, str] = {}
-        if sys.implementation.name == "cpython":
-            match_kwargs = {"match": re.escape(error_message)}
-        with pytest.raises(error_type, **match_kwargs):  # type: ignore[call-overload]
-            fn(s, ignorechars=ignorechars)
+def test_ignorechars_type(function: str, make_ignorechars: Any) -> None:
+    with make_ignorechars() as ignorechars:
+        fn = getattr(pybase64, function)
+        s = b"Zm\n9v"
+        error_type: type[BaseException] | None
+        if sys.version_info >= (3, 15):
+            _, error_type, error_message = run_ref(function, s, ignorechars=ignorechars)
+        elif (
+            sys.version_info < (3, 11)
+            and sys.implementation.name == "pypy"
+            and not getattr(ignorechars, "c_contiguous", True)
+        ):
+            error_type, error_message = BufferError, ""
+        else:
+            # ignorechars accepts the same types as b64encode 's'
+            _, error_type, error_message = run_ref("b64encode", ignorechars)
+        if error_type is None:
+            result = bytes(fn(s, ignorechars=ignorechars))
+            assert result == b"foo"
+        else:
+            match_kwargs: dict[str, str] = {}
+            if sys.implementation.name == "cpython":
+                match_kwargs = {"match": re.escape(error_message)}
+            with pytest.raises(error_type, **match_kwargs):  # type: ignore[call-overload]
+                fn(s, ignorechars=ignorechars)
 
 
 @pytest.mark.parametrize("function", DECODE_FUNCTIONS)
