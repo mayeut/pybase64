@@ -37,7 +37,7 @@ def progress_bar() -> ProgressBar:
     return cast("ProgressBar", nullcontext(FakeProgress()))
 
 
-def build_all_kwargs() -> list[DecodeArgs]:  # noqa: C901
+def build_all_kwargs() -> list[DecodeArgs]:
     result: list[DecodeArgs] = []
     ignorechars_choices = {
         True: (None,),
