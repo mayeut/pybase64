@@ -1208,9 +1208,8 @@ static void validate_result(simdutf::result& result, char const* in, size_t in_l
             return;
         }
         size_t padding = 0;
-        while (in[in_length - 1 - padding] == '=') {
+        while ((padding < in_length) && (in[in_length - 1 - padding] == '=')) {
             padding++;
-            assert(padding < in_length); /* simdutf doesn't accept an input full of '=' */
         }
         if ((result.count + padding) != ((in_length / 4) * 3)) {
             result.error = simdutf::error_code::INVALID_BASE64_CHARACTER;
