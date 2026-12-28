@@ -125,7 +125,7 @@ repair-wheel-command = [
 [tool.cibuildwheel.linux]
 repair-wheel-command = [
     "auditwheel repair --patcher=none -w {dest_dir} {wheel}",
-    "python3.14 tools/embed_sbom.py {dest_dir}",
+    "python3.15 tools/embed_sbom.py {dest_dir}",
 ]
 
 [tool.cibuildwheel.macos]

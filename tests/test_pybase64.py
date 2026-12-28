@@ -893,6 +893,10 @@ def test_decode_edge_cases(dfn: Decode) -> None:
         dfn(b"YQ=)", validate=True)
     with pytest.raises(BinAsciiError):
         dfn(b"YQ=)", padded=False, validate=True)
+    with pytest.raises(BinAsciiError):
+        dfn(b"\t", validate=True, canonical=True)
+    with pytest.raises(BinAsciiError):
+        dfn(b"Pe b\n 7yhI X", validate=True, canonical=True)
     assert dfn(b"YQ=)", padded=False) == b"a"
     assert dfn(b"YQ=)", padded=False, ignorechars=b")=") == b"a"
     assert dfn(b"YQ==", altchars=b"=!", validate=True) == b"a\x0f\xbe"

@@ -1200,9 +1200,6 @@ static void validate_result(simdutf::result& result, char const* in, size_t in_l
     if (result.is_err()) {
         return;
     }
-    if (padded & canonical) {
-        return; /* we use strict last chunk handling in this case */
-    }
     /* check no characters skipped */
     size_t remainder = in_length % 4;
     if (padded) {

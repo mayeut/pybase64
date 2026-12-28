@@ -343,7 +343,7 @@ def b64encode(
         msg = "wrapcol must be >= 0"
         raise ValueError(msg)
     if _PYTHON_3_15_API:
-        return builtin_encode(s, altchars, padded=padded, wrapcol=wrapcol)  # type: ignore[call-arg]
+        return builtin_encode(s, altchars, padded=padded, wrapcol=wrapcol)  # type: ignore[call-arg, unused-ignore]
     encoded = builtin_encode(s, altchars)
     if encoded and not padded:
         # len is >= 4

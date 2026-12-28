@@ -1,6 +1,6 @@
 # /// script
 # dependencies = ["lastversion>=3.5.0", "requests"]
-# requires-python = ">=3.14"
+# requires-python = ">=3.15"
 # ///
 import hashlib
 from pathlib import Path

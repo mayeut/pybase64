@@ -277,13 +277,13 @@ def docs(session: nox.Session) -> None:
     )
 
 
-@nox.session(python="3.14", reuse_venv=True, allow_parallel=False)
+@nox.session(python="3.15", reuse_venv=True, allow_parallel=False)
 def sbom(session: nox.Session) -> None:
     """Embed SBOM file in wheels."""
     session.run("python", "tools/embed_sbom.py", *session.posargs)
 
 
-@nox.session(python="3.14", allow_parallel=False)
+@nox.session(python="3.15", allow_parallel=False)
 def update_requirements(session: nox.Session) -> None:
     session.run(
         "uv",
@@ -337,7 +337,7 @@ def update_licence(session: nox.Session) -> None:
         session.log(f"\n{diff}")
 
 
-@nox.session(python="3.14", allow_parallel=False)
+@nox.session(python="3.15", allow_parallel=False)
 def update_simdutf(session: nox.Session) -> None:
     session.install_and_run_script("tools/update_simdutf.py")
     session.notify("update_licence", [])
