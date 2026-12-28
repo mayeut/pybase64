@@ -252,10 +252,10 @@ lint.flake8-tidy-imports.ban-relative-imports = "all"
 "docs/**.py" = ["ANN", "DTZ011", "ERA001", "INP001", "PTH"]
 "tests/**.py" = ["ANN401", "FBT003", "PERF", "S101", "SLF001", "TID252"]
 "noxfile.py" = ["FIX002", "S101", "TD"]
-"tools/**.py" = ["C901", "S607", "T201"]
+"tools/**.py" = ["C901", "INP001", "S607", "T201"]
 
 [tool.ruff.per-file-target-version]
-"tools/**.py" = "py314"
+"tools/**.py" = "py315"
 
 [tool.ruff.lint.flake8-tidy-imports.banned-api]
 "typing.Callable".msg = "Use collections.abc.Callable instead."
