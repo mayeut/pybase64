@@ -53,7 +53,7 @@ def build_all_kwargs() -> list[DecodeArgs]:
                             kwargs["altchars"] = altchars
                         if validate:
                             kwargs["validate"] = validate
-                        if ignorechars:
+                        if ignorechars is not None:
                             kwargs["ignorechars"] = ignorechars
                         if not padded:
                             kwargs["padded"] = padded
