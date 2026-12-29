@@ -187,6 +187,11 @@ Running macOS 27.2.1, Apple M1 Max, Apple clang version 21.0.0 (clang-2100.4.1.1
 
 Changelog
 =========
+1.6.0
+-----
+- Move to simdutf (speed-up)
+- Add ``decodebytes`` helper
+
 1.5.4
 -----
 - Fix canonical=True on some valid inputs (revert to base64 to ``5d5074cb856b9a53fe64f04ddf47812a85f4fb5a``)
