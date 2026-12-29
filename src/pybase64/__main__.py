@@ -20,100 +20,110 @@ if TYPE_CHECKING:
 def bench_one(
     duration: float,
     data: bytes,
-    module: ModuleType,
+    modules: list[ModuleType],
     altchars: bytes | None,
     kwargs: dict[str, bool | bytes],
 ) -> None:
     duration = duration / 2.0
-    combination_unsupported = all(
-        [
-            module is base64,
-            "ignorechars" in kwargs or "padded" in kwargs,
-            sys.version_info < (3, 15),
-        ],
-    )
     validate = kwargs["validate"]
     if validate and altchars is None and "ignorechars" not in kwargs and "padded" not in kwargs:
-        encbytes = module.encodebytes
-        number = 0
-        time = timer()
-        while True:
-            encodedcontent = encbytes(data)
-            number += 1
-            if timer() - time > duration:
-                break
-        iter_ = number
-        time = timer()
-        while iter_ > 0:
-            encodedcontent = encbytes(data)
-            iter_ -= 1
-        time = timer() - time
-        print(
-            "{:<24s} {:5.0f} MB/s ({:,d} bytes -> {:,d} bytes)".format(
-                module.__name__ + "." + encbytes.__name__ + ":",
-                ((number * len(data)) / (1024.0 * 1024.0)) / time,
-                len(data),
-                len(encodedcontent),
-            ),
-        )
-
-    if validate and "ignorechars" not in kwargs:
-        enc = module.b64encode
-        if combination_unsupported:
-            print("{:<24s}       N/A".format(module.__name__ + "." + enc.__name__ + ":"))
-        else:
+        for module in modules:
+            encbytes = module.encodebytes
             number = 0
             time = timer()
             while True:
-                encodedcontent = enc(data, altchars=altchars)
+                encodedcontent = encbytes(data)
                 number += 1
                 if timer() - time > duration:
                     break
             iter_ = number
             time = timer()
             while iter_ > 0:
-                encodedcontent = enc(data, altchars=altchars)
+                encodedcontent = encbytes(data)
                 iter_ -= 1
             time = timer() - time
             print(
-                "{:<24s} {:5.0f} MB/s ({:,d} bytes -> {:,d} bytes)".format(
-                    module.__name__ + "." + enc.__name__ + ":",
+                "{:<28s} {:5.0f} MB/s ({:,d} bytes -> {:,d} bytes)".format(
+                    module.__name__ + "." + encbytes.__name__ + ":",
                     ((number * len(data)) / (1024.0 * 1024.0)) / time,
                     len(data),
                     len(encodedcontent),
                 ),
             )
 
-    if kwargs.get("ignorechars") == b"\n" or not validate:
+    if validate and "ignorechars" not in kwargs:
+        for module in modules:
+            enc = module.b64encode
+            combination_unsupported = all(
+                [module is not pybase64, "padded" in kwargs, sys.version_info < (3, 15)],
+            )
+            if combination_unsupported:
+                print("{:<28s}       N/A".format(module.__name__ + "." + enc.__name__ + ":"))
+            else:
+                enc_kwargs = {}
+                if "padded" in kwargs:
+                    enc_kwargs["padded"] = kwargs["padded"]
+                number = 0
+                time = timer()
+                while True:
+                    encodedcontent = enc(data, altchars=altchars, **enc_kwargs)
+                    number += 1
+                    if timer() - time > duration:
+                        break
+                iter_ = number
+                time = timer()
+                while iter_ > 0:
+                    encodedcontent = enc(data, altchars=altchars, **enc_kwargs)
+                    iter_ -= 1
+                time = timer() - time
+                print(
+                    "{:<28s} {:5.0f} MB/s ({:,d} bytes -> {:,d} bytes)".format(
+                        module.__name__ + "." + enc.__name__ + ":",
+                        ((number * len(data)) / (1024.0 * 1024.0)) / time,
+                        len(data),
+                        len(encodedcontent),
+                    ),
+                )
+
+    if kwargs.get("ignorechars") == b" \t\f\r\n" or not validate:
         encodedcontent = pybase64.b64encode(data, altchars=altchars, wrapcol=76)
     else:
         encodedcontent = pybase64.b64encode(data, altchars=altchars)
-    dec = module.b64decode
-    if combination_unsupported:
-        print("{:<24s}       N/A".format(module.__name__ + "." + dec.__name__ + ":"))
-    else:
-        number = 0
-        time = timer()
-        while True:
-            decodedcontent = dec(encodedcontent, altchars=altchars, **kwargs)
-            number += 1
-            if timer() - time > duration:
-                break
-        iter_ = number
-        time = timer()
-        while iter_ > 0:
-            decodedcontent = dec(encodedcontent, altchars=altchars, **kwargs)
-            iter_ -= 1
-        time = timer() - time
-        print(
-            "{:<24s} {:5.0f} MB/s ({:,d} bytes -> {:,d} bytes)".format(
-                module.__name__ + "." + dec.__name__ + ":",
-                ((number * len(data)) / (1024.0 * 1024.0)) / time,
-                len(encodedcontent),
-                len(data),
-            ),
+
+    for module in modules:
+        dec = module.b64decode
+        combination_unsupported = all(
+            [
+                module is not pybase64,
+                "padded" in kwargs or "ignorechars" in kwargs,
+                sys.version_info < (3, 15),
+            ],
         )
-        assert decodedcontent == data  # noqa: S101
+        if combination_unsupported:
+            print("{:<28s}       N/A".format(module.__name__ + "." + dec.__name__ + ":"))
+        else:
+            number = 0
+            time = timer()
+            while True:
+                decodedcontent = dec(encodedcontent, altchars=altchars, **kwargs)
+                number += 1
+                if timer() - time > duration:
+                    break
+            iter_ = number
+            time = timer()
+            while iter_ > 0:
+                decodedcontent = dec(encodedcontent, altchars=altchars, **kwargs)
+                iter_ -= 1
+            time = timer() - time
+            print(
+                "{:<28s} {:5.0f} MB/s ({:,d} bytes -> {:,d} bytes)".format(
+                    module.__name__ + "." + dec.__name__ + ":",
+                    ((number * len(data)) / (1024.0 * 1024.0)) / time,
+                    len(encodedcontent),
+                    len(data),
+                ),
+            )
+            assert decodedcontent == data  # noqa: S101
 
 
 def readall(file: str) -> bytes:
@@ -130,11 +140,23 @@ def writeall(file: str, data: bytes) -> None:
 
 
 def benchmark(*, duration: float, input: str) -> None:  # noqa: A002
+    print(f"Python {sys.version}")
     print(__package__ + " " + pybase64.get_version())
     data = readall(input)
+    modules = [pybase64, base64]
+    try:
+        import fastpybase64  # type: ignore[import-not-found]  # noqa: PLC0415
+
+        print(
+            f"fastpybase64 {fastpybase64.__version__} "
+            f"(simdutf {fastpybase64.simdutf_version} - {fastpybase64.get_implementation()})",
+        )
+        modules.insert(1, fastpybase64)
+    except ImportError:
+        pass
     for altchars in [None, b"-_"]:
         for validate in [True, False]:
-            for ignorechars in [None, b"", b"\n"]:
+            for ignorechars in [None, b"", b" \t\f\r\n"]:
                 for padded in [True, False]:
                     # skip redundant combinations
                     if altchars is None and validate and padded and ignorechars == b"":
@@ -154,8 +176,7 @@ def benchmark(*, duration: float, input: str) -> None:  # noqa: A002
                     else:
                         title = f"{title}, ignorechars={ignorechars!r:s}"
                     print(f"{title}, padded={padded!r:s}")
-                    for module in [pybase64, base64]:
-                        bench_one(duration, data, module, altchars, kwargs)
+                    bench_one(duration, data, modules, altchars, kwargs)
 
 
 def encode(*, input: str, altchars: bytes | None, output: str) -> None:  # noqa: A002

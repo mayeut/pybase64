@@ -33,13 +33,12 @@ repos:
     language_version: "3.12"
     stages: [manual]
     'types_or': [ python, pyi ]
-    exclude: docs|tools|noxfile.py
+    exclude: docs|tests|tools|noxfile.py
     args: ["--python-version=3.9"]
     additional_dependencies:
       - mypy==1.20.2
       - packaging<26.4
       - pytest<9
-
 - repo: https://github.com/pre-commit/mirrors-mypy
   rev: ad26ebfa797fcb9b8f83275937c1c1d6e126719c  # frozen: v2.4.1
   hooks:
@@ -51,12 +50,13 @@ repos:
       - nox
       - pytest
   - id: mypy
-    name: mypy 3.14
+    name: mypy 3.15
     exclude: docs
-    args: ["--python-version=3.14"]
+    args: ["--python-version=3.15"]
     additional_dependencies:
       - nox
       - pytest
+      - types-requests
 
 - repo: https://github.com/zizmorcore/zizmor-pre-commit
   rev: c7d31dc612dffdd4d3b2f2b88b9660d3ab057ee8  # frozen: v1.33.1
