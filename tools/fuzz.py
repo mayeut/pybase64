@@ -1,3 +1,10 @@
+# SPDX-FileCopyrightText: 2026 Daniel Lemire <daniel@lemire.me>
+# SPDX-FileCopyrightText: 2026 Matthieu Darbois <mayeut@users.noreply.github.com>
+#
+# SPDX-License-Identifier: Apache-2.0 OR MIT
+#
+# This file is derived work of https://github.com/simdutf/fastpybase64/blob/v0.3.0/tests/test_base64.py
+
 import base64
 import random
 import warnings
