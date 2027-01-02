@@ -348,11 +348,13 @@ struct BufferInput {
 };
 
 struct BufferOrStrInput : BufferInput {
+    PyObject* _temp_ascii_bytes = nullptr;
     BufferOrStrInput() = default;
-    ~BufferOrStrInput() = default;
+    ~BufferOrStrInput() {
+        Py_XDECREF(_temp_ascii_bytes);
+    }
 
     bool from_buffer_or_str(PyObject* object) noexcept {
-        PyObject* temp = nullptr;
         if (PyUnicode_Check(object)) {
 #if PY_VERSION_HEX < 0x030c0000
             if (PyUnicode_READY(object) != 0) { /* GCOVR_EXCL_BR_WITHOUT_HIT: 2/4 */
@@ -365,8 +367,8 @@ struct BufferOrStrInput : BufferInput {
                 return true;
             }
 
-            object = temp = PyUnicode_AsASCIIString(object);
-            if (temp == nullptr) {
+            object = _temp_ascii_bytes = PyUnicode_AsASCIIString(object);
+            if (_temp_ascii_bytes == nullptr) {
                 if (PyErr_ExceptionMatches(PyExc_UnicodeEncodeError)) { /* GCOVR_EXCL_BR_WITHOUT_HIT: 1/2 */
                     PyErr_SetString(PyExc_ValueError, "string argument should contain only ASCII characters");
                 }
@@ -378,7 +380,6 @@ struct BufferOrStrInput : BufferInput {
             PyErr_Clear();
             PyErr_Format(PyExc_TypeError, "argument should be a bytes-like object or ASCII string, not '%s'", get_object_type_short_name(object));
         }
-        Py_XDECREF(temp);
         return result;
     }
 };
