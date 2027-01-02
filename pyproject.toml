@@ -148,7 +148,7 @@ select = "*-manylinux_riscv64"
 environment = { AUDITWHEEL_PLAT="manylinux_2_31_${AUDITWHEEL_ARCH}" }
 
 [[tool.cibuildwheel.overrides]]
-select = "*-musllinux_{ppc64le,riscv64,s390x}"
+select = "*-musllinux_{ppc64le,s390x}"
 build-frontend = { name = "build", args = ["--no-isolation"] }  # switch to "--dependency-constraints-txt" once 3.9 is dropped
 before-build = "python -m pip install --no-deps --only-binary=:all: --require-hashes -r requirements/build-system/requirements-ci.txt"
 
