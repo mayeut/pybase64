@@ -70,8 +70,8 @@ def mv_slice_step2(s: bytes) -> Generator[Any, None, None]:
 
 @contextmanager
 def str_ascii_needs_conversion(s: bytes) -> Generator[Any, None, None]:
-    if not hasattr(ctypes, "pythonapi"):
-        pytest.skip(reason="ctypes.pythonapi not available")
+    if sys.implementation.name != "cpython":
+        pytest.skip(reason="cpython only")
     dec_ref = ctypes.pythonapi.Py_DecRef
     dec_ref.argtypes = [ctypes.c_void_p]
     unicode_new = ctypes.pythonapi.PyUnicode_New

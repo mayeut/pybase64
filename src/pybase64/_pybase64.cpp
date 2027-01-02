@@ -348,10 +348,10 @@ struct BufferInput {
 };
 
 struct BufferOrStrInput : BufferInput {
-    PyObject* _temp_str = nullptr;
+    PyObject* _temp_ascii_bytes = nullptr;
     BufferOrStrInput() = default;
     ~BufferOrStrInput() {
-        Py_XDECREF(_temp_str);
+        Py_XDECREF(_temp_ascii_bytes);
     }
 
     bool from_buffer_or_str(PyObject* object) noexcept {
@@ -367,8 +367,8 @@ struct BufferOrStrInput : BufferInput {
                 return true;
             }
 
-            object = _temp_str = PyUnicode_AsASCIIString(object);
-            if (_temp_str == nullptr) {
+            object = _temp_ascii_bytes = PyUnicode_AsASCIIString(object);
+            if (_temp_ascii_bytes == nullptr) {
                 if (PyErr_ExceptionMatches(PyExc_UnicodeEncodeError)) { /* GCOVR_EXCL_BR_WITHOUT_HIT: 1/2 */
                     PyErr_SetString(PyExc_ValueError, "string argument should contain only ASCII characters");
                 }
