@@ -187,8 +187,8 @@ Running macOS 27.2.1, Apple M1 Max, Apple clang version 21.0.0 (clang-2100.4.1.1
 
 Changelog
 =========
-Future
-------
+1.6.1
+-----
 - Update simdutf to 9.7.0
 - Fix use-after-free when str input requires conversion
 
