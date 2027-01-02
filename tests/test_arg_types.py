@@ -72,6 +72,8 @@ def mv_slice_step2(s: bytes) -> Generator[Any, None, None]:
 def str_ascii_needs_conversion(s: bytes) -> Generator[Any, None, None]:
     if not hasattr(ctypes, "pythonapi"):
         pytest.skip(reason="ctypes.pythonapi not available")
+    dec_ref = ctypes.pythonapi.Py_DecRef
+    dec_ref.argtypes = [ctypes.c_void_p]
     unicode_new = ctypes.pythonapi.PyUnicode_New
     unicode_new.restype = ctypes.c_void_p
     unicode_new.argtypes = [ctypes.c_ssize_t, ctypes.c_uint32]
@@ -92,6 +94,7 @@ def str_ascii_needs_conversion(s: bytes) -> Generator[Any, None, None]:
     assert result == ascii_str
     assert not result.isascii()
     yield result
+    dec_ref(result_)
 
 
 @pytest.mark.parametrize("function", ALL_FUNCTIONS)
