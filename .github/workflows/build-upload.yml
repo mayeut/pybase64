@@ -40,7 +40,7 @@ jobs:
     needs: [prebuild]
     permissions:
       contents: read
-    runs-on: "${{ matrix.runs-on }}${{ case(startsWith(matrix.archs, 'x86_64'), '', '-arm') }}"
+    runs-on: "${{ matrix.runs-on }}${{ case(matrix.platform != 'linux', '', startsWith(matrix.archs, 'x86_64'), '', startsWith(matrix.archs, 'i686'), '', '-arm') }}"
     strategy:
       fail-fast: false
       matrix:
