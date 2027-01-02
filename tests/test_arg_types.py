@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import array
 import base64
+import ctypes
 import re
 import sys
 from contextlib import contextmanager, nullcontext
@@ -67,6 +68,32 @@ def mv_slice_step2(s: bytes) -> Generator[Any, None, None]:
         yield _s
 
 
+@contextmanager
+def str_ascii_needs_conversion(s: bytes) -> Generator[Any, None, None]:
+    if not hasattr(ctypes, "pythonapi"):
+        pytest.skip(reason="ctypes.pythonapi not available")
+    unicode_new = ctypes.pythonapi.PyUnicode_New
+    unicode_new.restype = ctypes.c_void_p
+    unicode_new.argtypes = [ctypes.c_ssize_t, ctypes.c_uint32]
+    unicode_copy = ctypes.pythonapi.PyUnicode_CopyCharacters
+    unicode_copy.restype = ctypes.c_ssize_t
+    unicode_copy.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_ssize_t,
+        ctypes.py_object,
+        ctypes.c_ssize_t,
+        ctypes.c_ssize_t,
+    ]
+    ascii_str = s.decode("ascii")
+    result_ = unicode_new(len(s), 255)
+    len_ = unicode_copy(result_, 0, ascii_str, 0, len(ascii_str))
+    assert len_ == len(ascii_str)
+    result = ctypes.cast(result_, ctypes.py_object).value
+    assert result == ascii_str
+    assert not result.isascii()
+    yield result
+
+
 @pytest.mark.parametrize("function", ALL_FUNCTIONS)
 def test_no_args(function: str) -> None:
     fn = getattr(pybase64, function)
@@ -106,6 +133,7 @@ def test_s_twice(function: str) -> None:
         lambda: nullcontext(array.array("B", b"Zm9v")),
         lambda: nullcontext(array.array("i", [0, 1, 2, 3])),
         lambda: mv_cast(b"Zm9v", "B", (2, 2)),
+        lambda: str_ascii_needs_conversion(b"Zm9v"),
     ],
 )
 def test_s_type(function: str, make_s: Any) -> None:
@@ -188,6 +216,7 @@ def relaxed_input(altchars: Any) -> Any:
         lambda: nullcontext(array.array("B", b"/+")),
         lambda: nullcontext(array.array("h", [9])),
         lambda: mv_cast(b"/+", "B", (1, 2)),
+        lambda: str_ascii_needs_conversion(b"/+"),
     ],
 )
 def test_altchars_type(function: str, make_altchars: Any) -> None:
